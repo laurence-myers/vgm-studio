@@ -566,3 +566,68 @@ fn shift_brackets_the_loop_with_the_two_mouse_buttons() {
     // ...and the right button does nothing at all.
     assert_eq!(waveform_action(7, 500, true, false), None);
 }
+
+/// An SN76489 VGM declaring `version` with its data at `header_len`.
+fn sized_vgm(version: u32, header_len: usize) -> vgms_core::VgmFile {
+    fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut bytes = vec![0u8; header_len];
+    bytes[..4].copy_from_slice(b"Vgm ");
+    put_u32(&mut bytes, 0x08, version);
+    if version >= 0x150 {
+        put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
+    }
+    put_u32(&mut bytes, 0x0C, 3_579_545); // SN76489 clock
+    bytes.extend_from_slice(&[0x50, 0x9F, 0x62, 0x50, 0xBF, 0x62, 0x66]);
+    let eof = bytes.len();
+    put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
+    vgms_core::vgm::file::read("old.vgm", &bytes).unwrap()
+}
+
+fn save_volume_modifier(harness: &mut Harness<'static, VgmStudioApp>, volume_modifier: u8) {
+    act(
+        harness,
+        Action::Edit(EditAction::SaveVgmMetadata {
+            loop_point: None,
+            loop_end: None,
+            loop_base: 0,
+            loop_modifier: 0,
+            volume_modifier,
+        }),
+    );
+}
+
+#[test]
+fn a_volume_modifier_on_an_old_header_upgrades_it_and_says_so() {
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x110, 0x40));
+    save_volume_modifier(&mut harness, 0x20);
+
+    assert!(harness.state().alerts.is_empty());
+    assert_eq!(
+        harness.state().status,
+        "Updated VGM metadata (upgraded from v1.10 to v1.60 to hold it)."
+    );
+    let file = harness.state().editor.vgm().expect("a VGM");
+    assert_eq!(file.header.version(), 0x160);
+    assert_eq!(file.header.volume_modifier(), 0x20);
+}
+
+#[test]
+fn a_volume_modifier_with_nowhere_to_go_raises_an_alert() {
+    // v1.60 already, data at 0x40: no upgrade reaches 0x7C.
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x160, 0x40));
+    save_volume_modifier(&mut harness, 0x20);
+
+    assert_eq!(harness.state().alerts.len(), 1, "reported, not swallowed");
+    assert_eq!(
+        harness
+            .state()
+            .editor
+            .vgm()
+            .unwrap()
+            .header
+            .volume_modifier(),
+        0
+    );
+}

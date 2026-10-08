@@ -227,7 +227,7 @@ impl VgmStudioApp {
         loop_modifier: u8,
         volume_modifier: u8,
     ) {
-        let dropped = self.editor.set_vgm_metadata(
+        let outcome = self.editor.set_vgm_metadata(
             loop_point,
             loop_end,
             loop_base,
@@ -236,13 +236,23 @@ impl VgmStudioApp {
         );
         // The stored loop is now the marked one, so re-arm playback.
         self.push_loop_config();
-        if dropped {
+        if outcome.loop_dropped {
             self.alerts.push_back(Alert::new(
                 crate::strings::APP_LOOP_CLEARED_TITLE,
                 crate::strings::APP_LOOP_CLEARED_BODY,
             ));
-        } else {
-            self.status = crate::strings::APP_STATUS_VGM_METADATA_UPDATED.to_owned();
+        }
+        if let Some(why) = &outcome.refused {
+            self.alerts.push_back(Alert::new(
+                crate::strings::APP_VGM_FIELDS_REFUSED_TITLE,
+                crate::strings::app_vgm_fields_refused(why),
+            ));
+        }
+        if !outcome.loop_dropped && outcome.refused.is_none() {
+            self.status = match &outcome.upgraded_from {
+                Some(version) => crate::strings::app_status_vgm_metadata_upgraded(version),
+                None => crate::strings::APP_STATUS_VGM_METADATA_UPDATED.to_owned(),
+            };
         }
     }
 

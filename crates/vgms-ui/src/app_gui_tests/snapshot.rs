@@ -897,6 +897,7 @@ fn a_non_opl_document_can_be_tagged_and_have_its_loop_edited() {
             .state_mut()
             .editor
             .set_vgm_metadata(Some(2), None, 1, 0, 0x20)
+            .loop_dropped
     );
     let file = harness.state().editor.vgm().unwrap();
     assert_eq!(file.loop_index(), Some(2));

@@ -706,6 +706,14 @@ impl VgmHeader {
         self.loop_modifier
     }
 
+    /// Whether the header reaches the loop base and modifier at `0x7E`/`0x7F`
+    /// -- the same header-length rule as
+    /// [`Self::has_volume_modifier_slot`], two bytes further on.
+    #[must_use]
+    pub fn has_loop_count_slots(&self) -> bool {
+        self.raw.len() > offset::LOOP_MODIFIER
+    }
+
     /// Sets the loop base and modifier -- the two bytes `vgm_stat`'s play-count
     /// formula reads.
     ///
@@ -713,7 +721,7 @@ impl VgmHeader {
     /// put them; they are v1.51/v1.60 additions, and a shorter header predates
     /// both.
     pub fn set_loop_counts(&mut self, base: u8, modifier: u8) -> bool {
-        if self.raw.len() <= offset::LOOP_MODIFIER {
+        if !self.has_loop_count_slots() {
             return false;
         }
         self.raw[offset::LOOP_BASE] = base;

@@ -153,6 +153,19 @@ pub enum OptimizeVgmOutcome {
     KeptOriginal(String),
 }
 
+/// What [`Editor::set_vgm_metadata`] had to do beyond storing the fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VgmMetadataOutcome {
+    /// The loop point was past the end of the current song and was cleared.
+    pub loop_dropped: bool,
+    /// The version (e.g. `"1.10"`) the file was upgraded from to v1.60 to give
+    /// its loop counts or volume modifier a slot players read.
+    pub upgraded_from: Option<String>,
+    /// Why the file could not be given that slot; the loop counts and volume
+    /// modifier it lacked room for were left as they were.
+    pub refused: Option<String>,
+}
+
 /// What loading a DRO found, for the two load-time warning dialogs.
 /// Always all-clear for a VGM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -969,13 +982,20 @@ impl Editor {
         self.metadata_dirty = true;
     }
 
-    /// Applies the edited VGM header fields. Not undoable. Returns `true` if the
-    /// loop point was out of range for the *current* (possibly shortened since
-    /// the dialog opened) song and had to be dropped, so the caller can surface
-    /// it instead of losing it silently.
+    /// Applies the edited VGM header fields. Not undoable. The outcome says what
+    /// the caller should surface rather than let pass silently.
     ///
-    /// An out-of-range loop point is dropped rather than stored: the VGM writer
+    /// An out-of-range loop point (for the *current* song, possibly shortened
+    /// since the dialog opened) is dropped rather than stored: the VGM writer
     /// panics on a loop point past the end.
+    ///
+    /// A header that stops before the loop counts (`0x7E`/`0x7F`) or the volume
+    /// modifier (`0x7C`) has no slot players read them from -- every pre-1.50
+    /// file, and a later one whose data starts early. When a non-zero value is
+    /// asked of one, the file is first upgraded to v1.60, which grows the header
+    /// to `0x80` and is refused if it would change how the song plays. A refusal
+    /// leaves those fields as they were, and the outcome says why. Zero needs no
+    /// slot: it is what such a file already plays at.
     pub fn set_vgm_metadata(
         &mut self,
         loop_point: Option<usize>,
@@ -983,10 +1003,32 @@ impl Editor {
         loop_base: u8,
         loop_modifier: u8,
         volume_modifier: u8,
-    ) -> bool {
+    ) -> VgmMetadataOutcome {
+        let mut outcome = VgmMetadataOutcome::default();
         let Some(file) = self.vgm.as_mut() else {
-            return false;
+            return outcome;
         };
+        let needs_room = (volume_modifier != 0 && !file.header.has_volume_modifier_slot())
+            || ((loop_base, loop_modifier) != (0, 0) && !file.header.has_loop_count_slots());
+        if needs_room {
+            let from = file.header.version_string();
+            match vgms_core::vgm::version::upgrade(file, vgms_core::vgm::version::UPGRADE_CEILING) {
+                Ok(Some(upgraded)) => {
+                    // The stream is untouched (the upgrade checks it), so rows,
+                    // markers and selection all still line up.
+                    *file = upgraded;
+                    outcome.upgraded_from = Some(from);
+                }
+                Ok(None) => {
+                    outcome.refused = Some(format!(
+                        "only a file older than v1.60 can be upgraded to make room (this one is \
+                         v{from}, its data at {:#X})",
+                        file.header.data_start()
+                    ));
+                }
+                Err(error) => outcome.refused = Some(error.to_string()),
+            }
+        }
         let len = file.len();
         let clamped = loop_point.filter(|&index| index < len);
         let dropped = clamped != loop_point;
@@ -1009,12 +1051,13 @@ impl Editor {
         file.set_loop_rows(clamped, clamped_end);
         file.header.set_loop_counts(loop_base, loop_modifier);
         file.header.set_volume_modifier(volume_modifier);
-        let changed = fields(file) != before;
+        let changed = fields(file) != before || outcome.upgraded_from.is_some();
 
         self.markers = RangeMarkers::from_vgm(file);
         self.refresh_vgm_views();
         self.metadata_dirty |= changed;
-        dropped
+        outcome.loop_dropped = dropped;
+        outcome
     }
 
     /// Writes the marked region into the song's VGM loop fields.
@@ -1810,14 +1853,18 @@ mod tests {
         let len = editor.len();
 
         // The dialog captured a longer song than the one being edited now.
-        let dropped = editor.set_vgm_metadata(Some(len + 50), None, 0, 0, 0);
+        let dropped = editor
+            .set_vgm_metadata(Some(len + 50), None, 0, 0, 0)
+            .loop_dropped;
         assert!(dropped, "the caller is told the loop point was dropped");
         assert_eq!(editor.vgm().unwrap().vgm_meta().loop_point, None);
         // The write path must not panic on what was just stored.
         editor.save_bytes().unwrap();
 
         // A valid loop point still lands, and is not reported as dropped.
-        let dropped = editor.set_vgm_metadata(Some(len - 1), None, 1, 2, 3);
+        let dropped = editor
+            .set_vgm_metadata(Some(len - 1), None, 1, 2, 3)
+            .loop_dropped;
         assert!(!dropped);
         let meta = editor.vgm().unwrap().vgm_meta();
         assert_eq!(meta.loop_point, Some(len - 1));
@@ -1826,6 +1873,82 @@ mod tests {
             (1, 2, 3)
         );
         editor.save_bytes().unwrap();
+    }
+
+    /// An SN76489 VGM declaring `version` with its data at `header_len`: a few
+    /// writes and waits, so it has rows to loop.
+    fn sized_vgm(version: u32, header_len: usize) -> VgmFile {
+        fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut bytes = vec![0u8; header_len];
+        bytes[..4].copy_from_slice(b"Vgm ");
+        put_u32(&mut bytes, 0x08, version);
+        if version >= 0x150 {
+            put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
+        }
+        put_u32(&mut bytes, 0x0C, 3_579_545); // SN76489 clock
+        bytes.extend_from_slice(&[0x50, 0x9F, 0x62, 0x50, 0xBF, 0x62, 0x66]);
+        let eof = bytes.len();
+        put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
+        vgms_core::vgm::file::read("old.vgm", &bytes).unwrap()
+    }
+
+    #[test]
+    fn header_fields_with_no_slot_upgrade_the_file_to_hold_them() {
+        // v1.10: the header ends at 0x40, so players read none of the three.
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x110, 0x40));
+        let rows = editor.len();
+
+        let outcome = editor.set_vgm_metadata(Some(1), None, 1, 2, 0x20);
+
+        assert_eq!(outcome.upgraded_from.as_deref(), Some("1.10"));
+        assert_eq!(outcome.refused, None);
+        assert!(!outcome.loop_dropped);
+        assert!(editor.is_dirty());
+        assert_eq!(editor.len(), rows, "the stream is untouched");
+        let saved = vgms_core::vgm::file::read("old.vgm", &editor.save_bytes().unwrap()).unwrap();
+        assert_eq!(saved.header.version(), 0x160);
+        let meta = saved.vgm_meta();
+        assert_eq!(meta.loop_point, Some(1));
+        assert_eq!(
+            (meta.loop_base, meta.loop_modifier, meta.volume_modifier),
+            (1, 2, 0x20)
+        );
+    }
+
+    #[test]
+    fn zeroed_fields_and_a_full_header_need_no_upgrade() {
+        // Zero is what a slot-less file already plays at.
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x110, 0x40));
+        let outcome = editor.set_vgm_metadata(Some(1), None, 0, 0, 0);
+        assert_eq!(outcome, VgmMetadataOutcome::default());
+        let saved = vgms_core::vgm::file::read("old.vgm", &editor.save_bytes().unwrap()).unwrap();
+        assert_eq!(saved.header.version(), 0x110);
+
+        // A v1.51 header that runs to 0x80 is read by players as it is.
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x151, 0x80));
+        let outcome = editor.set_vgm_metadata(None, None, 1, 2, 0x20);
+        assert_eq!(outcome.upgraded_from, None);
+        let saved = vgms_core::vgm::file::read("old.vgm", &editor.save_bytes().unwrap()).unwrap();
+        assert_eq!(saved.header.version(), 0x151);
+        assert_eq!(saved.header.volume_modifier(), 0x20);
+    }
+
+    #[test]
+    fn header_fields_no_upgrade_can_make_room_for_are_reported() {
+        // Already v1.60, yet its data starts at 0x40.
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x160, 0x40));
+
+        let outcome = editor.set_vgm_metadata(Some(1), None, 0, 0, 0x20);
+
+        let why = outcome.refused.expect("reported, not dropped silently");
+        assert!(why.contains("1.60"), "{why}");
+        assert_eq!(outcome.upgraded_from, None);
+        // The loop point still lands; only the modifier had nowhere to go.
+        let meta = editor.vgm().unwrap().vgm_meta();
+        assert_eq!(meta.loop_point, Some(1));
+        assert_eq!(meta.volume_modifier, 0);
     }
 
     #[test]

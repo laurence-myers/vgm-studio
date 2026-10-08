@@ -147,6 +147,7 @@ pub(crate) const APP_CONFIRM_PACK_CLOSE_BODY: &str =
 pub(crate) const APP_CONFIRM_EXPORT_TITLE: &str = "Export anyway?";
 pub(crate) const APP_CONFIRM_DELETE_SCREENSHOT_TITLE: &str = "Delete screenshot?";
 
+pub(crate) const APP_VGM_FIELDS_REFUSED_TITLE: &str = "Header fields not applied";
 pub(crate) const APP_LOOP_CLEARED_TITLE: &str = "Loop point cleared";
 pub(crate) const APP_LOOP_CLEARED_BODY: &str =
     "The loop start was past the end of the song and has been cleared.";
@@ -393,6 +394,21 @@ pub(crate) fn app_busy_scanning_volumes(done: usize, total: usize) -> String {
 
 pub(crate) fn app_status_loop_candidates(count: impl std::fmt::Display) -> String {
     format!("Found {count} loop candidate(s).")
+}
+
+/// The status after the VGM header dialog's fields needed the file upgraded to
+/// hold them.
+pub(crate) fn app_status_vgm_metadata_upgraded(from: &str) -> String {
+    format!("Updated VGM metadata (upgraded from v{from} to v1.60 to hold it).")
+}
+
+/// The alert when the VGM header dialog's loop counts or volume modifier had
+/// nowhere to go.
+pub(crate) fn app_vgm_fields_refused(why: &str) -> String {
+    format!(
+        "Some fields were left unchanged: this file's header stops before the loop \
+         counts or volume modifier, so players would not read them, and {why}."
+    )
 }
 
 /// The alert for tracks Apply Suggested Modifiers left unchanged: one line per
