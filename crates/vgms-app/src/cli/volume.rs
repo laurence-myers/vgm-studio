@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use vgms_core::VgmFile;
 
 /// The player-reachable multiplier range the modifier ladder spans (`0.25x` at
 /// `0xC1` up to `64x` at `0xC0`); a `--boost` outside it cannot be encoded.
@@ -104,29 +105,53 @@ fn resolve_modifier(args: &Args) -> Result<u8> {
 /// Reads one VGM, writes the modifier, and serialises it to the chosen output
 /// (gzipping when that path is a `.vgz`). Returns the path written.
 fn apply_one(input: &Path, modifier: u8, suffix: Option<&str>) -> Result<PathBuf> {
+    let (name, file) = read_vgm(input, "volume")?;
+    let output = output_path(input, suffix);
+    save_with_modifier(file, &name, modifier, &output)?;
+    Ok(output)
+}
+
+/// Reads `input` as a VGM (or VGZ), returning its file name alongside it. A DRO,
+/// or anything else that does not parse as a VGM, is refused with `command`
+/// named in the message.
+pub(crate) fn read_vgm(input: &Path, command: &str) -> Result<(String, VgmFile)> {
     let raw = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let name = input
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("input.vgm");
-    let mut file = vgms_core::vgm::file::read(name, &raw).map_err(|error| {
+        .unwrap_or("input.vgm")
+        .to_owned();
+    let file = vgms_core::vgm::file::read(&name, &raw).map_err(|error| {
         anyhow::anyhow!(
-            "volume only applies to VGM files; {} could not be read as one ({error})",
+            "{command} only applies to VGM files; {} could not be read as one ({error})",
             input.display()
         )
     })?;
+    Ok((name, file))
+}
+
+/// Sets `file`'s volume modifier and writes it to `output`, gzipping when that
+/// path is a `.vgz`.
+///
+/// # Errors
+/// If the header predates VGM v1.60 (no slot for the modifier -- nothing is
+/// written), or serialising or writing fails.
+pub(crate) fn save_with_modifier(
+    mut file: VgmFile,
+    name: &str,
+    modifier: u8,
+    output: &Path,
+) -> Result<()> {
     if !file.header.set_volume_modifier(modifier) {
         bail!("header predates VGM v1.60 (no volume-modifier slot); left unchanged");
     }
-    let output = output_path(input, suffix);
-    let bytes = if is_vgz(&output) {
+    let bytes = if is_vgz(output) {
         file.name = name.to_owned();
         vgms_core::vgm::file::write_gzipped(&file).context("gzipping the song")?
     } else {
         vgms_core::vgm::file::write(&file).context("serialising the song")?
     };
-    std::fs::write(&output, &bytes).with_context(|| format!("writing {}", output.display()))?;
-    Ok(output)
+    std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))
 }
 
 fn is_vgz(path: &Path) -> bool {

@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand};
 pub mod optimize;
 pub mod play;
 pub mod render;
+pub mod replaygain;
 pub mod retrowave;
 pub mod split;
 pub mod volume;
@@ -56,6 +57,10 @@ pub enum Command {
     Optimize(optimize::Args),
     /// Batch-apply a volume boost (the header Volume Modifier) to VGM files.
     Volume(volume::Args),
+    /// Level a folder of VGMs as one album: measure every track, then set each
+    /// header Volume Modifier from the loudest peak.
+    #[command(name = "replaygain")]
+    ReplayGain(replaygain::Args),
     /// List RetroWave OPL3 hardware and play a test chord on it.
     #[command(name = "retrowave-probe")]
     RetrowaveProbe(retrowave::Args),
@@ -91,6 +96,7 @@ pub fn run(command: Command) -> Result<()> {
         Command::Split(args) => split::run(&args),
         Command::Optimize(args) => optimize::run(&args),
         Command::Volume(args) => volume::run(&args),
+        Command::ReplayGain(args) => replaygain::run(&args),
         Command::RetrowaveProbe(args) => retrowave::run(&args),
     }
 }
@@ -178,6 +184,31 @@ mod tests {
             .is_err(),
             "boost and modifier cannot both be given"
         );
+        // replaygain takes one folder, upgrading old files unless told to skip.
+        let Some(Command::ReplayGain(args)) =
+            Cli::try_parse_from(["vgmstudio", "replaygain", "pack"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected a replaygain command");
+        };
+        assert_eq!(args.folder, PathBuf::from("pack"));
+        assert_eq!(args.old_versions, replaygain::OldVersions::Upgrade);
+        let Some(Command::ReplayGain(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "replaygain",
+            "--old-versions",
+            "skip",
+            "--dry-run",
+            "pack",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected a replaygain command");
+        };
+        assert_eq!(args.old_versions, replaygain::OldVersions::Skip);
+        assert!(args.dry_run);
         assert!(matches!(
             Cli::try_parse_from(["vgmstudio", "retrowave-probe"])
                 .unwrap()
