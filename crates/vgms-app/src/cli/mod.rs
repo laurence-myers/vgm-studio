@@ -170,6 +170,22 @@ mod tests {
         };
         assert_eq!(args.inputs.len(), 2);
         assert_eq!(args.boost, Some(2.0));
+        assert_eq!(args.old_versions, volume::OldVersions::Upgrade);
+        let Some(Command::Volume(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "volume",
+            "--old-versions",
+            "skip",
+            "--modifier",
+            "0x20",
+            "a.vgm",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected a volume command");
+        };
+        assert_eq!(args.old_versions, volume::OldVersions::Skip);
         // --boost and --modifier are mutually exclusive.
         assert!(
             Cli::try_parse_from([
@@ -193,7 +209,7 @@ mod tests {
             panic!("expected a replaygain command");
         };
         assert_eq!(args.folder, PathBuf::from("pack"));
-        assert_eq!(args.old_versions, replaygain::OldVersions::Upgrade);
+        assert_eq!(args.old_versions, volume::OldVersions::Upgrade);
         let Some(Command::ReplayGain(args)) = Cli::try_parse_from([
             "vgmstudio",
             "replaygain",
@@ -207,7 +223,7 @@ mod tests {
         else {
             panic!("expected a replaygain command");
         };
-        assert_eq!(args.old_versions, replaygain::OldVersions::Skip);
+        assert_eq!(args.old_versions, volume::OldVersions::Skip);
         assert!(args.dry_run);
         assert!(matches!(
             Cli::try_parse_from(["vgmstudio", "retrowave-probe"])

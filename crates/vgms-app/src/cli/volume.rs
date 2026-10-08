@@ -1,20 +1,30 @@
 //! `vgmstudio volume`: batch-apply a volume boost to VGM files.
 //!
-//! Writes the header's Volume Modifier byte (offset 0x7C, a v1.60 field) across
-//! one or more files. The boost is given either as a linear multiplier
+//! Writes the header's Volume Modifier byte (offset 0x7C) across one or more
+//! files. The boost is given either as a linear multiplier
 //! (`--boost 2`, snapped to the modifier ladder) or as the raw byte
 //! (`--modifier 0x20`). In place by default, like `optimize`; `--suffix` writes
 //! copies beside the originals instead.
 //!
-//! A DRO is rejected (it has no VGM header), and a header too short to hold the
-//! field -- one predating v1.60 -- is reported and skipped rather than silently
-//! doing nothing. The batch continues past a failing file; it only errors out if
-//! every file failed.
+//! Players read the byte wherever the header reaches it -- any v1.50+ header
+//! that runs past 0x7C, whatever the spec's v1.60 says (see
+//! [`VgmHeader::has_volume_modifier_slot`](vgms_core::vgm::header::VgmHeader::has_volume_modifier_slot)).
+//! A file whose header stops short -- every pre-1.50 file, and a 1.50+ one whose
+//! data starts early -- has nowhere players look, and `--old-versions` decides
+//! what happens to it: `upgrade` (the default) restamps it as v1.60 through
+//! [`upgrade_for_volume_modifier`], which refuses -- and the file is reported
+//! and left alone -- if the upgrade would change how it plays; `skip` leaves it
+//! as it is. Unity (`0x00`) is what such a file already plays at, so it needs
+//! no upgrade.
+//!
+//! A DRO is rejected (it has no VGM header). The batch continues past a failing
+//! file; it only errors out if every file failed.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use vgms_core::VgmFile;
+use vgms_core::vgm::version::upgrade_for_volume_modifier;
 
 /// The player-reachable multiplier range the modifier ladder spans (`0.25x` at
 /// `0xC1` up to `64x` at `0xC0`); a `--boost` outside it cannot be encoded.
@@ -42,6 +52,54 @@ pub struct Args {
     /// untouched. Without it, files are overwritten in place.
     #[arg(long)]
     pub suffix: Option<String>,
+    /// What to do with a file whose header is too short for players to read
+    /// the modifier (every file before VGM v1.50, and a later one whose data
+    /// starts before 0x7D): `upgrade` restamps it as v1.60 (growing the header,
+    /// and only when the file plays exactly as before), `skip` leaves it as it
+    /// is.
+    #[arg(long, value_enum, default_value_t = OldVersions::Upgrade)]
+    pub old_versions: OldVersions,
+}
+
+/// The `--old-versions` policy, shared with `replaygain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OldVersions {
+    /// Upgrade the file to v1.60 so the modifier takes effect.
+    Upgrade,
+    /// Leave the file untouched.
+    Skip,
+}
+
+/// Where a file stands for carrying a modifier, once `--old-versions` has had
+/// its say.
+pub(crate) enum Prepared {
+    /// Ready to take the modifier.
+    Ready(VgmFile),
+    /// Upgraded from the version given (e.g. `"1.10"`), so that it can.
+    Upgraded(VgmFile, String),
+    /// Too short to hold it, and left alone under `skip`; its version.
+    Skipped(String),
+}
+
+/// Makes `file` ready to carry `modifier`: as it is when players will read the
+/// byte (or the modifier is unity, which a slot-less file already plays at),
+/// else upgraded or skipped as `policy` says.
+///
+/// # Errors
+/// If the file needs an upgrade and it is refused.
+pub(crate) fn prepare(file: VgmFile, modifier: u8, policy: OldVersions) -> Result<Prepared> {
+    if modifier == 0 || file.header.has_volume_modifier_slot() {
+        return Ok(Prepared::Ready(file));
+    }
+    let version = file.header.version_string();
+    match policy {
+        OldVersions::Skip => Ok(Prepared::Skipped(version)),
+        OldVersions::Upgrade => match upgrade_for_volume_modifier(&file) {
+            Ok(Some(upgraded)) => Ok(Prepared::Upgraded(upgraded, version)),
+            Ok(None) => Ok(Prepared::Ready(file)),
+            Err(error) => bail!("v{version} cannot be upgraded: {error}; left unchanged"),
+        },
+    }
 }
 
 /// Parses a `--modifier` byte: decimal, or hex with a `0x`/`0X` prefix.
@@ -64,17 +122,27 @@ fn parse_byte(text: &str) -> std::result::Result<u8, String> {
 /// *every* input failed. A single file's failure is reported and skipped.
 pub fn run(args: &Args) -> Result<()> {
     let modifier = resolve_modifier(args)?;
+    let factor = vgms_core::volume_modifier_factor(modifier);
     let mut failures = 0usize;
     for input in &args.inputs {
-        match apply_one(input, modifier, args.suffix.as_deref()) {
-            Ok(output) => {
-                let factor = vgms_core::volume_modifier_factor(modifier);
+        match apply_one(input, modifier, args.suffix.as_deref(), args.old_versions) {
+            Ok(Applied::Written {
+                output,
+                upgraded_from,
+            }) => {
+                let note = upgraded_from
+                    .map(|version| format!(", upgraded from v{version} to v1.60"))
+                    .unwrap_or_default();
                 println!(
-                    "{} -> {}: volume modifier {modifier:#04X} ({factor:.2}x)",
+                    "{} -> {}: volume modifier {modifier:#04X} ({factor:.2}x){note}",
                     input.display(),
                     output.display()
                 );
             }
+            Ok(Applied::Skipped { version }) => println!(
+                "{}: v{version} header has no room for the volume modifier; skipped",
+                input.display()
+            ),
             Err(error) => {
                 eprintln!("{}: {error:#}", input.display());
                 failures += 1;
@@ -102,13 +170,39 @@ fn resolve_modifier(args: &Args) -> Result<u8> {
     }
 }
 
+/// What [`apply_one`] did with a file.
+enum Applied {
+    /// Written to `output`, after an upgrade from `upgraded_from` if it needed
+    /// one.
+    Written {
+        output: PathBuf,
+        upgraded_from: Option<String>,
+    },
+    /// Left alone under `--old-versions skip`.
+    Skipped { version: String },
+}
+
 /// Reads one VGM, writes the modifier, and serialises it to the chosen output
-/// (gzipping when that path is a `.vgz`). Returns the path written.
-fn apply_one(input: &Path, modifier: u8, suffix: Option<&str>) -> Result<PathBuf> {
+/// (gzipping when that path is a `.vgz`) -- upgrading or skipping a file with
+/// no room for the modifier, as `policy` says.
+fn apply_one(
+    input: &Path,
+    modifier: u8,
+    suffix: Option<&str>,
+    policy: OldVersions,
+) -> Result<Applied> {
     let (name, file) = read_vgm(input, "volume")?;
+    let (file, upgraded_from) = match prepare(file, modifier, policy)? {
+        Prepared::Ready(file) => (file, None),
+        Prepared::Upgraded(file, version) => (file, Some(version)),
+        Prepared::Skipped(version) => return Ok(Applied::Skipped { version }),
+    };
     let output = output_path(input, suffix);
     save_with_modifier(file, &name, modifier, &output)?;
-    Ok(output)
+    Ok(Applied::Written {
+        output,
+        upgraded_from,
+    })
 }
 
 /// Reads `input` as a VGM (or VGZ), returning its file name alongside it. A DRO,
@@ -131,19 +225,25 @@ pub(crate) fn read_vgm(input: &Path, command: &str) -> Result<(String, VgmFile)>
 }
 
 /// Sets `file`'s volume modifier and writes it to `output`, gzipping when that
-/// path is a `.vgz`.
+/// path is a `.vgz`. Unity goes out unchanged from a header with no slot, since
+/// that is what it already plays at; [`prepare`] makes room for anything else.
 ///
 /// # Errors
-/// If the header predates VGM v1.60 (no slot for the modifier -- nothing is
-/// written), or serialising or writing fails.
+/// If the header has no slot for a non-unity modifier (nothing is written), or
+/// serialising or writing fails.
 pub(crate) fn save_with_modifier(
     mut file: VgmFile,
     name: &str,
     modifier: u8,
     output: &Path,
 ) -> Result<()> {
-    if !file.header.set_volume_modifier(modifier) {
-        bail!("header predates VGM v1.60 (no volume-modifier slot); left unchanged");
+    if !file.header.set_volume_modifier(modifier) && modifier != 0 {
+        bail!(
+            "the v{} header ends at {:#X}, before the volume modifier, so players would \
+             not read it; left unchanged",
+            file.header.version_string(),
+            file.header.data_start()
+        );
     }
     let bytes = if is_vgz(output) {
         file.name = name.to_owned();
@@ -193,7 +293,27 @@ mod tests {
             boost,
             modifier,
             suffix: None,
+            old_versions: OldVersions::Upgrade,
         }
+    }
+
+    /// A v1.10 VGM in the legacy layout -- data at 0x40, so no slot players
+    /// read for the modifier -- with one SN76489 write and an end marker.
+    fn legacy_vgm_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x40];
+        bytes[..4].copy_from_slice(b"Vgm ");
+        bytes[0x08..0x0C].copy_from_slice(&0x110u32.to_le_bytes());
+        bytes[0x0C..0x10].copy_from_slice(&3_579_545u32.to_le_bytes()); // SN76489 clock
+        bytes.extend_from_slice(&[0x50, 0x9F, 0x66]); // write, end marker
+        let eof = (bytes.len() - 0x04) as u32;
+        bytes[0x04..0x08].copy_from_slice(&eof.to_le_bytes());
+        let file = vgms_core::vgm::file::read("x.vgm", &bytes).unwrap();
+        assert!(!file.header.has_volume_modifier_slot());
+        vgms_core::vgm::file::write(&file).unwrap()
+    }
+
+    fn read_back(path: &Path) -> VgmFile {
+        vgms_core::vgm::file::read("x.vgm", &std::fs::read(path).unwrap()).unwrap()
     }
 
     /// A minimal but valid wholly-OPL2 VGM (a synthesised 0x80-byte header that
@@ -229,8 +349,53 @@ mod tests {
 
         run(&args(vec![input.clone()], None, Some(0x40))).unwrap();
 
-        let file = vgms_core::vgm::file::read("x.vgm", &std::fs::read(&input).unwrap()).unwrap();
+        let file = read_back(&input);
         assert_eq!(file.header.volume_modifier(), 0x40);
+        // A v1.51 header that reaches 0x7C is honoured as it is: no restamp.
+        assert_eq!(file.header.version(), 0x151);
+        std::fs::remove_file(&input).ok();
+    }
+
+    #[test]
+    fn a_header_without_a_slot_is_upgraded_by_default() {
+        let input = temp_path("legacy-upgrade.vgm");
+        std::fs::write(&input, legacy_vgm_bytes()).unwrap();
+
+        run(&args(vec![input.clone()], None, Some(0x20))).unwrap();
+
+        let file = read_back(&input);
+        assert_eq!(file.header.version(), 0x160);
+        assert_eq!(file.header.volume_modifier(), 0x20);
+        std::fs::remove_file(&input).ok();
+    }
+
+    #[test]
+    fn skipping_leaves_a_header_without_a_slot_untouched() {
+        let input = temp_path("legacy-skip.vgm");
+        let original = legacy_vgm_bytes();
+        std::fs::write(&input, &original).unwrap();
+
+        let skip = Args {
+            old_versions: OldVersions::Skip,
+            ..args(vec![input.clone()], None, Some(0x20))
+        };
+        // A skip is not a failure, so even the only input does not error out.
+        run(&skip).unwrap();
+
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+        std::fs::remove_file(&input).ok();
+    }
+
+    #[test]
+    fn unity_needs_no_slot_and_no_upgrade() {
+        let input = temp_path("legacy-unity.vgm");
+        std::fs::write(&input, legacy_vgm_bytes()).unwrap();
+
+        run(&args(vec![input.clone()], None, Some(0x00))).unwrap();
+
+        let file = read_back(&input);
+        assert_eq!(file.header.version(), 0x110, "unity is what it plays at");
+        assert_eq!(file.header.volume_modifier(), 0x00);
         std::fs::remove_file(&input).ok();
     }
 

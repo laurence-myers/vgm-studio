@@ -15,13 +15,15 @@
 //! A track with no chip this app can render is reported and left alone: it
 //! cannot be measured, so it neither sets the album peak nor gets a modifier.
 //!
-//! The modifier is a v1.60 field, and players ignore it in an older file even
-//! when its header has the bytes. `--old-versions` decides what happens to one:
-//! `upgrade` (the default) restamps it as v1.60 through
-//! [`vgms_core::vgm::version::upgrade`], which refuses -- and the file is
-//! reported and left alone -- if the upgrade would change how it plays; `skip`
-//! leaves it as it is. An old file is measured either way, so it still sets the
-//! album peak when it is the loudest.
+//! Players read the modifier wherever the header reaches 0x7C, so a v1.50 or
+//! v1.51 file with a full header takes it as it is. One whose header stops
+//! short -- every pre-1.50 file, and a later one whose data starts early -- is
+//! what `--old-versions` is for, as in `vgmstudio volume`: `upgrade` (the
+//! default) restamps it as v1.60 through
+//! [`vgms_core::vgm::version::upgrade_for_volume_modifier`], which refuses --
+//! and the file is reported and left alone -- if the upgrade would change how it
+//! plays; `skip` leaves it as it is. Such a file is measured either way, so it
+//! still sets the album peak when it is the loudest.
 //!
 //! The batch continues past a failing file; it only errors out if every file
 //! failed.
@@ -32,11 +34,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use vgms_core::VgmFile;
-use vgms_core::vgm::version::{UPGRADE_CEILING, upgrade};
 use vgms_synth::Peak;
 use vgms_synth::resample::ResampleMode;
 
-use crate::cli::volume::{read_vgm, save_with_modifier};
+use crate::cli::volume::{OldVersions, Prepared, prepare, read_vgm, save_with_modifier};
 use crate::load_config;
 
 /// The extensions a VGM can carry; matched case-insensitively.
@@ -56,21 +57,13 @@ pub struct Args {
     /// Measure and report the modifiers, but write nothing.
     #[arg(short = 'n', long)]
     pub dry_run: bool,
-    /// What to do with a file older than VGM v1.60, whose players ignore the
-    /// volume modifier: `upgrade` restamps it as v1.60 (growing a short header,
+    /// What to do with a file whose header is too short for players to read
+    /// the modifier (every file before VGM v1.50, and a later one whose data
+    /// starts before 0x7D): `upgrade` restamps it as v1.60 (growing the header,
     /// and only when the file plays exactly as before), `skip` leaves it as it
     /// is. Either way it still counts toward the album peak.
     #[arg(long, value_enum, default_value_t = OldVersions::Upgrade)]
     pub old_versions: OldVersions,
-}
-
-/// The `--old-versions` policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum OldVersions {
-    /// Upgrade the file to v1.60 so the modifier takes effect.
-    Upgrade,
-    /// Leave the file untouched.
-    Skip,
 }
 
 /// One readable VGM in the folder, ready to measure.
@@ -152,47 +145,39 @@ fn run_with(args: &Args, sample_rate: u32, resampling: ResampleMode) -> Result<(
     let mut skipped = 0usize;
     for (track, peak) in tracks.into_iter().zip(&peaks) {
         let current = track.file.header.volume_modifier();
-        let version = track.file.header.version();
-        let is_old = version < UPGRADE_CEILING;
         let clipped = if peak.clipped { " (clipped)" } else { "" };
         let level = format!(
             "{}: peak {:.1} dBFS{clipped}",
             track.name,
             vgms_core::peak_dbfs(peak.max_level)
         );
-        // Unity needs no slot, so an old file already at it is done too; any
-        // other modifier only counts once the version makes players read it.
-        if current == modifier && (modifier == 0 || !is_old) {
+        // A header with no slot reads back as unity, which is what it plays
+        // at, so an old file already at unity is done too.
+        if current == modifier {
             println!("{level}, modifier {current:#04X} unchanged");
             continue;
         }
-        let mut file = Arc::unwrap_or_clone(track.file);
-        let mut note = String::new();
-        if is_old {
-            let version = vgms_core::vgm::header::format_version(version);
-            match args.old_versions {
-                OldVersions::Skip => {
-                    println!("{level}, v{version} predates the volume modifier; skipped");
-                    skipped += 1;
-                    continue;
-                }
-                OldVersions::Upgrade => match upgrade(&file, UPGRADE_CEILING) {
-                    Ok(Some(newer)) => {
-                        file = newer;
-                        note = format!(", upgraded from v{version}");
-                        upgraded += 1;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!(
-                            "{level}: v{version} cannot be upgraded: {error}; left unchanged"
-                        );
-                        failures += 1;
-                        continue;
-                    }
-                },
+        let (file, note) = match prepare(
+            Arc::unwrap_or_clone(track.file),
+            modifier,
+            args.old_versions,
+        ) {
+            Ok(Prepared::Ready(file)) => (file, String::new()),
+            Ok(Prepared::Upgraded(file, version)) => {
+                upgraded += 1;
+                (file, format!(", upgraded from v{version}"))
             }
-        }
+            Ok(Prepared::Skipped(version)) => {
+                println!("{level}, v{version} header has no room for the modifier; skipped");
+                skipped += 1;
+                continue;
+            }
+            Err(error) => {
+                eprintln!("{level}: {error:#}");
+                failures += 1;
+                continue;
+            }
+        };
         if !args.dry_run
             && let Err(error) = save_with_modifier(file, &track.name, modifier, &track.path)
         {
@@ -215,7 +200,7 @@ fn run_with(args: &Args, sample_rate: u32, resampling: ResampleMode) -> Result<(
         summary.push_str(&format!(", {upgraded} upgraded to v1.60"));
     }
     if skipped > 0 {
-        summary.push_str(&format!(", {skipped} pre-v1.60 skipped"));
+        summary.push_str(&format!(", {skipped} with no room for it skipped"));
     }
     println!("{summary}");
     if failures > 0 && failures == paths.len() {
@@ -318,7 +303,14 @@ mod tests {
     /// A wholly-OPL2 VGM holding one sustained note for a second, its carrier
     /// at total level `carrier_level` (`0x00` loudest; each step is -0.75 dB).
     fn note_vgm(carrier_level: u8) -> Vec<u8> {
+        note_vgm_with_header(carrier_level, synthesise_header().len())
+    }
+
+    /// [`note_vgm`] with its v1.51 header cut to `header_len` bytes.
+    fn note_vgm_with_header(carrier_level: u8, header_len: usize) -> Vec<u8> {
         let mut bytes = synthesise_header();
+        bytes.truncate(header_len);
+        bytes[0x34..0x38].copy_from_slice(&((header_len - 0x34) as u32).to_le_bytes());
         bytes[0x50..0x54].copy_from_slice(&3_579_545u32.to_le_bytes()); // YM3812 clock
         bytes[0x18..0x1C].copy_from_slice(&44_100u32.to_le_bytes()); // total samples
         for (register, value) in [
@@ -366,29 +358,42 @@ mod tests {
             .version()
     }
 
-    /// `note_vgm` restamped as v1.60, so it needs no upgrade.
-    fn current_note_vgm(carrier_level: u8) -> Vec<u8> {
-        let mut bytes = note_vgm(carrier_level);
-        bytes[0x08..0x0C].copy_from_slice(&0x160u32.to_le_bytes());
+    /// [`note_vgm`] with its data starting at 0x60, so its header stops before
+    /// the 0x7C slot players read the modifier from. (A pre-1.50 file is the
+    /// other such case, but every chip with a core in these tests -- the OPL
+    /// family -- has its clock past the 0x40 such a file ends at.)
+    fn short_note_vgm(carrier_level: u8) -> Vec<u8> {
+        let bytes = note_vgm_with_header(carrier_level, 0x60);
+        let file = vgms_core::vgm::file::read("x.vgm", &bytes).unwrap();
+        assert!(!file.header.has_volume_modifier_slot());
         bytes
     }
 
+    fn peak_of(path: &Path) -> i16 {
+        vgms_synth::measure_vgm_peak(
+            Arc::new(read_vgm(path, "test").unwrap().1),
+            RATE,
+            ResampleMode::default(),
+        )
+        .max_level
+    }
+
     #[test]
-    fn an_old_file_is_upgraded_by_default() {
+    fn a_header_without_a_slot_is_upgraded_by_default() {
         let folder = temp_folder("upgrade");
         let old = folder.join("old.vgm");
         let current = folder.join("current.vgm");
-        // The synthesised header is v1.51: old enough that players would
-        // ignore the modifier.
-        std::fs::write(&old, note_vgm(0x08)).unwrap();
-        std::fs::write(&current, current_note_vgm(0x08)).unwrap();
-        assert_eq!(version_of(&old), 0x151);
+        std::fs::write(&old, short_note_vgm(0x08)).unwrap();
+        std::fs::write(&current, note_vgm(0x08)).unwrap();
 
         run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
 
         assert_eq!(version_of(&old), 0x160, "upgraded to carry the modifier");
         assert_eq!(modifier_of(&old), modifier_of(&current));
         assert_ne!(modifier_of(&old), 0x00);
+        // The synthesised header is v1.51 and runs to 0x80, which players read
+        // the modifier from as it is: no restamp.
+        assert_eq!(version_of(&current), 0x151);
         std::fs::remove_dir_all(&folder).ok();
     }
 
@@ -397,9 +402,13 @@ mod tests {
         let folder = temp_folder("skip");
         let old_loud = folder.join("old loud.vgm");
         let current_quiet = folder.join("current quiet.vgm");
-        let original = note_vgm(0x08);
+        let original = short_note_vgm(0x08);
         std::fs::write(&old_loud, &original).unwrap();
-        std::fs::write(&current_quiet, current_note_vgm(0x20)).unwrap();
+        std::fs::write(&current_quiet, note_vgm(0x30)).unwrap();
+        assert!(
+            peak_of(&old_loud) > peak_of(&current_quiet),
+            "the fixture's old track must be the loud one"
+        );
 
         let skip = Args {
             old_versions: OldVersions::Skip,
