@@ -182,15 +182,60 @@ impl PackTrack {
 
     /// Re-serialises the track with its VGM volume modifier set to `modifier`,
     /// keeping the file name (and thus the format). `None` if it is not a VGM.
+    ///
+    /// A header that stops before `0x7C` -- every pre-1.50 file, and a later one
+    /// whose data starts early -- has no slot players read, so it is upgraded to
+    /// v1.60 first ([`vgms_core::vgm::version::upgrade_for_volume_modifier`]);
+    /// an `Err` when that is refused, rather than a byte nobody would hear. A
+    /// v1.50/v1.51 header that reaches `0x7C` is honoured as it is. Unity needs
+    /// no slot: it is what such a file already plays at.
     #[must_use]
-    pub fn revolumed(&self, modifier: u8) -> Option<Result<Vec<u8>, String>> {
-        let mut file = VgmFile::clone(self.vgm()?);
-        // A header too short to hold the field predates it; there is nowhere to
-        // write the modifier, so the track is left alone.
-        file.header
-            .set_volume_modifier(modifier)
-            .then(|| write_vgm(&file))
+    pub fn revolumed(&self, modifier: u8) -> Option<Result<Revolumed, String>> {
+        let original = self.vgm()?;
+        let mut upgraded_from = None;
+        let mut file = if modifier == 0 {
+            VgmFile::clone(original)
+        } else {
+            match vgms_core::vgm::version::upgrade_for_volume_modifier(original) {
+                Ok(None) => VgmFile::clone(original),
+                Ok(Some(upgraded)) => {
+                    upgraded_from = Some(original.header.version_string());
+                    upgraded
+                }
+                Err(error) => {
+                    return Some(Err(format!(
+                        "its v{} header has no room for a volume modifier, and it \
+                         cannot be upgraded to one: {error}",
+                        original.header.version_string()
+                    )));
+                }
+            }
+        };
+        file.header.set_volume_modifier(modifier);
+        Some(write_vgm(&file).map(|bytes| Revolumed {
+            bytes,
+            upgraded_from,
+        }))
     }
+}
+
+/// A track re-serialised with a new volume modifier ([`TrackEntry::revolumed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revolumed {
+    pub bytes: Vec<u8>,
+    /// The version (e.g. `"1.10"`) it was upgraded from to v1.60 to make room
+    /// for the modifier, if it had to be.
+    pub upgraded_from: Option<String>,
+}
+
+/// What Apply Suggested Modifiers would do ([`PackState::suggested_modifier_plan`]).
+#[derive(Debug, Clone, Default)]
+pub struct ModifierPlan {
+    /// The rewrite, as one undoable batch; `None` when no track would change.
+    pub transaction: Option<PackTransaction>,
+    /// The tracks whose modifier should change but cannot, each with why. They
+    /// are left out of the batch, never written with a byte players ignore.
+    pub refused: Vec<(String, String)>,
 }
 
 /// The chips a file declares, as the kinds [`vgms_synth::playability`] takes.
@@ -517,15 +562,22 @@ impl PackState {
     /// convention) unless [`Self::album_normalize`] is off, when each track is
     /// normalised to its own peak.
     ///
-    /// `None` when nothing would change -- no peaks scanned yet, or every track's
-    /// modifier already matches its suggestion. Tracks with no peak, no path, or
-    /// that are not VGMs are skipped, so the batch touches only what it must.
+    /// No transaction when nothing would change -- no peaks scanned yet, or
+    /// every track's modifier already matches its suggestion. Tracks with no
+    /// peak, no path, or that are not VGMs are skipped, so the batch touches only
+    /// what it must. A track whose header has no room for the modifier is
+    /// upgraded to v1.60 in the same batch (the label counts them), and one that
+    /// cannot be is listed in [`ModifierPlan::refused`] instead.
     #[must_use]
-    pub fn suggested_modifier_transaction(&self) -> Option<PackTransaction> {
-        let album_peak = self.peaks.values().map(|peak| peak.max_level).max()?;
+    pub fn suggested_modifier_plan(&self) -> ModifierPlan {
+        let mut plan = ModifierPlan::default();
+        let Some(album_peak) = self.peaks.values().map(|peak| peak.max_level).max() else {
+            return plan;
+        };
         let album = self.album_normalize.then_some(album_peak);
         let mut forward = Vec::new();
         let mut inverse = Vec::new();
+        let mut upgraded = 0usize;
         for track in &self.tracks {
             let (Some(path), Some(peak)) = (track.path.clone(), self.peaks.get(&track.file_name))
             else {
@@ -540,29 +592,39 @@ impl PackState {
             if new_modifier == current {
                 continue; // nothing changed for this track
             }
-            if let Some(Ok(bytes)) = track.revolumed(new_modifier) {
-                forward.push(PackMutation::Write {
-                    path: path.clone(),
-                    bytes,
-                });
-                inverse.push(PackMutation::Write {
-                    path,
-                    bytes: track.bytes.clone(),
-                });
+            match track.revolumed(new_modifier) {
+                Some(Ok(revolumed)) => {
+                    upgraded += usize::from(revolumed.upgraded_from.is_some());
+                    forward.push(PackMutation::Write {
+                        path: path.clone(),
+                        bytes: revolumed.bytes,
+                    });
+                    inverse.push(PackMutation::Write {
+                        path,
+                        bytes: track.bytes.clone(),
+                    });
+                }
+                Some(Err(why)) => plan.refused.push((track.file_name.clone(), why)),
+                None => {}
             }
         }
         if forward.is_empty() {
-            return None;
+            return plan;
         }
         let count = forward.len();
-        Some(PackTransaction {
-            label: format!(
-                "Set volume modifier on {count} track{}",
-                if count == 1 { "" } else { "s" }
-            ),
+        let mut label = format!(
+            "Set volume modifier on {count} track{}",
+            if count == 1 { "" } else { "s" }
+        );
+        if upgraded > 0 {
+            label.push_str(&format!(" ({upgraded} upgraded to v1.60)"));
+        }
+        plan.transaction = Some(PackTransaction {
+            label,
             forward,
             inverse,
-        })
+        });
+        plan
     }
 
     /// Whether any pack or track release date is a slash-separated date the
@@ -596,7 +658,7 @@ impl PackState {
     /// The transaction that rewrites every track's GD3 release date from slashes
     /// to hyphens (`1994/03/01` -> `1994-03-01`), skipping tracks whose date needs
     /// no change. `None` when nothing would change. Mirrors
-    /// [`Self::suggested_modifier_transaction`]: per-track `Write` mutations with
+    /// [`Self::suggested_modifier_plan`]: per-track `Write` mutations with
     /// undo for free.
     #[must_use]
     pub fn date_hyphenation_transaction(&self) -> Option<PackTransaction> {
@@ -1642,7 +1704,7 @@ mod tests {
         let state = PackState::from_folder(folder("Sonic", files), None);
         assert_eq!(state.tracks[0].volume_modifier(), Some(0));
 
-        let bytes = state.tracks[0].revolumed(0x20).unwrap().unwrap();
+        let bytes = state.tracks[0].revolumed(0x20).unwrap().unwrap().bytes;
         let reread = vgms_core::vgm::file::read("01 Theme.vgm", &bytes).unwrap();
         assert_eq!(reread.header.volume_modifier(), 0x20);
         assert_eq!(reread.chip_list(), "SN76489, YM2612");
@@ -1780,6 +1842,88 @@ mod tests {
             .volume_modifier()
     }
 
+    /// An SN76489 song declaring `version`, its data starting at `header_len`.
+    fn sized_song(name: &str, version: u32, header_len: usize) -> PickedFile {
+        fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut bytes = vec![0u8; header_len];
+        bytes[..4].copy_from_slice(b"Vgm ");
+        put_u32(&mut bytes, 0x08, version);
+        if version >= 0x150 {
+            put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
+        }
+        put_u32(&mut bytes, ChipKind::Sn76489.clock_offset(), 3_579_545);
+        bytes.extend_from_slice(&[0x50, 0x9F, 0x62, 0x66]); // write, one frame, end
+        let eof = bytes.len();
+        put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
+        PickedFile {
+            name: name.to_owned(),
+            path: Some(PathBuf::from(format!("C:/pack/{name}"))),
+            bytes,
+        }
+    }
+
+    fn version_of(bytes: &[u8]) -> u32 {
+        vgms_core::vgm::file::read("x.vgm", bytes)
+            .unwrap()
+            .header
+            .version()
+    }
+
+    #[test]
+    fn applying_upgrades_a_track_with_no_room_for_the_modifier_and_says_so() {
+        // A v1.10 header ends at 0x40, so players never read 0x7C; a v1.51 one
+        // that runs to 0x80 is read as it is.
+        let files = vec![
+            sized_song("01 Old.vgm", 0x110, 0x40),
+            sized_song("02 Full.vgm", 0x151, 0x80),
+        ];
+        let mut state = PackState::from_folder(folder("Game", files), None);
+        state.peaks.insert("01 Old.vgm".to_owned(), peak(0x4000));
+        state.peaks.insert("02 Full.vgm".to_owned(), peak(0x4000));
+
+        let plan = state.suggested_modifier_plan();
+        assert!(plan.refused.is_empty(), "{:?}", plan.refused);
+        let txn = plan.transaction.expect("both change");
+        assert_eq!(
+            txn.label,
+            "Set volume modifier on 2 tracks (1 upgraded to v1.60)"
+        );
+        let written: Vec<(u32, u8)> = txn
+            .forward
+            .iter()
+            .map(|mutation| match mutation {
+                PackMutation::Write { bytes, .. } => (version_of(bytes), modifier_of(bytes)),
+                other => panic!("only writes, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(written, vec![(0x160, 0x20), (0x151, 0x20)]);
+    }
+
+    #[test]
+    fn a_track_that_cannot_make_room_is_reported_not_written() {
+        // Already v1.60, yet its data starts at 0x40: no upgrade can reach 0x7C.
+        let files = vec![
+            sized_song("01 Short.vgm", 0x160, 0x40),
+            tagged_song("02 Fine.vgm", tag("Game", "B", "R")),
+        ];
+        let mut state = PackState::from_folder(folder("Game", files), None);
+        state.peaks.insert("01 Short.vgm".to_owned(), peak(0x4000));
+        state.peaks.insert("02 Fine.vgm".to_owned(), peak(0x4000));
+
+        let plan = state.suggested_modifier_plan();
+        let refused: Vec<&str> = plan.refused.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(refused, ["01 Short.vgm"]);
+        assert!(plan.refused[0].1.contains("no room"), "{:?}", plan.refused);
+        let txn = plan.transaction.expect("the other track still changes");
+        assert_eq!(txn.forward.len(), 1);
+        assert!(matches!(
+            &txn.forward[0],
+            PackMutation::Write { path, .. } if path.ends_with("02 Fine.vgm")
+        ));
+    }
+
     #[test]
     fn refresh_keeps_peaks_for_header_edits_and_drops_them_for_audio_edits() {
         let files = vec![
@@ -1796,7 +1940,8 @@ mod tests {
         let header_edit = state.tracks[0]
             .revolumed(0x20)
             .expect("a VGM")
-            .expect("writes");
+            .expect("writes")
+            .bytes;
         let other_file =
             vgms_core::convert::dro_to_vgm(&crate::test_song::tone_song()).expect("converts");
         let audio_edit = vgms_core::vgm::file::write(&other_file).expect("writes");
@@ -1828,7 +1973,7 @@ mod tests {
         ];
         let mut state = PackState::from_folder(folder("Game", files), None);
         // No peaks scanned yet: nothing to apply.
-        assert!(state.suggested_modifier_transaction().is_none());
+        assert!(state.suggested_modifier_plan().transaction.is_none());
 
         // The loudest track peaks at half scale, the other at an eighth.
         state.peaks.insert("01 Loud.vgm".to_owned(), peak(0x4000));
@@ -1838,7 +1983,8 @@ mod tests {
         // (a half-scale album peak means +1 doubling, 0x20) -- preserving their
         // relative loudness.
         let txn = state
-            .suggested_modifier_transaction()
+            .suggested_modifier_plan()
+            .transaction
             .expect("both differ from the fixture default");
         let modifiers: Vec<u8> = txn
             .forward
@@ -1866,7 +2012,10 @@ mod tests {
         state.peaks.insert("01 Loud.vgm".to_owned(), peak(0x4000)); // half -> 0x20
         state.peaks.insert("02 Quiet.vgm".to_owned(), peak(0x1000)); // eighth -> 0x60
 
-        let txn = state.suggested_modifier_transaction().expect("both change");
+        let txn = state
+            .suggested_modifier_plan()
+            .transaction
+            .expect("both change");
         let modifiers: Vec<u8> = txn
             .forward
             .iter()

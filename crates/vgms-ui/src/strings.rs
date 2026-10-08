@@ -107,6 +107,9 @@ pub(crate) const APP_STATUS_NO_RENDERABLE_TRACKS: &str = "No tracks this app can
 pub(crate) const APP_STATUS_STILL_SCANNING: &str = "Still scanning volumes...";
 pub(crate) const APP_STATUS_MODIFIERS_NOOP: &str =
     "Volume modifiers: nothing to change (scan volumes first).";
+pub(crate) const APP_STATUS_MODIFIERS_NONE_APPLIED: &str =
+    "Volume modifiers: nothing applied (see the alert).";
+pub(crate) const APP_MODIFIERS_REFUSED_TITLE: &str = "Volume modifier not applied";
 pub(crate) const APP_STATUS_DATE_CONVERTED: &str = "Converted the pack date to hyphens.";
 pub(crate) const APP_STATUS_NO_DATES: &str = "No slash-separated dates to convert.";
 pub(crate) const APP_STATUS_NAMES_MATCH: &str = "Every file name already matches its tag.";
@@ -390,6 +393,16 @@ pub(crate) fn app_busy_scanning_volumes(done: usize, total: usize) -> String {
 
 pub(crate) fn app_status_loop_candidates(count: impl std::fmt::Display) -> String {
     format!("Found {count} loop candidate(s).")
+}
+
+/// The alert for tracks Apply Suggested Modifiers left unchanged: one line per
+/// track, with why.
+pub(crate) fn app_modifiers_refused(refused: &[(String, String)]) -> String {
+    let lines: Vec<String> = refused
+        .iter()
+        .map(|(track, why)| format!("{track}: {why}"))
+        .collect();
+    format!("These tracks were left unchanged:\n{}", lines.join("\n"))
 }
 
 pub(crate) fn app_status_scanned_volumes(count: impl std::fmt::Display) -> String {

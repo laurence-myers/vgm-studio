@@ -129,7 +129,7 @@ fn pack_scan_measures_non_opl_tracks_too() {
         "the non-OPL SN76489 track was scanned too"
     );
     assert!(
-        pack.suggested_modifier_transaction().is_some(),
+        pack.suggested_modifier_plan().transaction.is_some(),
         "Apply/Album are no longer greyed out"
     );
 }
