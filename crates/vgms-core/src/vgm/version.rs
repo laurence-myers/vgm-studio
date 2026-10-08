@@ -78,12 +78,22 @@ fn chips_version(header: &VgmHeader) -> u32 {
 }
 
 /// The version the header's non-zero fields need.
+///
+/// The volume modifier is taken at 1.50, not the 1.60 the spec lists it under,
+/// because that is where players start reading it: VGMPlay and libvgm honour
+/// `0x7C` in any 1.50+ header long enough to hold it (see
+/// [`VgmHeader::has_volume_modifier_slot`]), and this app writes it in place
+/// there. Holding it at 1.60 would have the audit flag every such file the
+/// moment it was levelled.
 fn fields_version(header: &VgmHeader) -> u32 {
     let mut version = 0;
+    if header.volume_modifier() != 0 {
+        version = version.max(FLOOR);
+    }
     if header.loop_modifier() != 0 {
         version = version.max(0x0000_0151);
     }
-    if header.volume_modifier() != 0 || header.loop_base() != 0 {
+    if header.loop_base() != 0 {
         version = version.max(0x0000_0160);
     }
     if header.extra().is_some() {
@@ -289,6 +299,29 @@ pub fn upgrade(file: &VgmFile, to: u32) -> Result<Option<VgmFile>> {
     Ok(Some(upgraded))
 }
 
+/// `file` given a volume-modifier slot players will read, by [`upgrade`] to
+/// [`UPGRADE_CEILING`]. `Ok(None)` when it already has one
+/// ([`VgmHeader::has_volume_modifier_slot`]) -- including a v1.50 or v1.51 file
+/// whose header runs to `0x80`, which players honour as it is.
+///
+/// # Errors
+/// If [`upgrade`] refuses, or the file already declares 1.60 or later with a
+/// header that stops short of `0x7C`, which no upgrade reaches.
+pub fn upgrade_for_volume_modifier(file: &VgmFile) -> Result<Option<VgmFile>> {
+    if file.header.has_volume_modifier_slot() {
+        return Ok(None);
+    }
+    match upgrade(file, UPGRADE_CEILING)? {
+        Some(upgraded) => Ok(Some(upgraded)),
+        None => Err(Error::file(format!(
+            "its v{} header ends at {:#X}, before the volume modifier, and only an \
+             older file can be upgraded to make room",
+            file.header.version_string(),
+            file.header.data_start()
+        ))),
+    }
+}
+
 /// The YM2413's clock, which 1.00/1.01 shared with the YM2612 and YM2151.
 const SHARED_FM_CLOCK: usize = 0x10;
 
@@ -442,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_modifier_needs_1_60_and_a_loop_modifier_1_51() {
+    fn a_volume_modifier_needs_1_50_and_a_loop_modifier_1_51() {
         let mut file = vgm(0x171, &[(ChipKind::Ym3812, 3_579_545)], &[0x66]);
         assert_eq!(minimum_of(&file), 0x0000_0151, "the chip's own field");
 
@@ -453,8 +486,13 @@ mod tests {
             "a loop modifier needs no more"
         );
 
+        // Players read the volume modifier from 1.50 on, so it raises nothing
+        // past the chip's own 1.51 -- and only a loop base needs 1.60.
         file.header.set_volume_modifier(0x20);
-        assert_eq!(minimum_of(&file), 0x0000_0160, "and a volume modifier");
+        assert_eq!(minimum_of(&file), 0x0000_0151, "a volume modifier neither");
+
+        file.header.set_loop_counts(1, 3);
+        assert_eq!(minimum_of(&file), 0x0000_0160, "but a loop base does");
     }
 
     #[test]
@@ -521,6 +559,34 @@ mod tests {
         assert_eq!(upgraded.header.data_start(), 0x80, "no growth needed");
         assert_eq!(upgraded.header.loop_offset(), file.header.loop_offset());
         assert_eq!(upgraded.body.raw(), file.body.raw());
+    }
+
+    #[test]
+    fn a_long_1_51_header_already_has_a_modifier_slot() {
+        // Players read 0x7C wherever the header reaches it, whatever the version.
+        let file = old_vgm(0x151, 0x80, &[(0x0C, 3_579_545)], &SN_STREAM);
+        assert!(file.header.has_volume_modifier_slot());
+        assert!(upgrade_for_volume_modifier(&file).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_header_without_a_modifier_slot_is_upgraded_to_one() {
+        for (version, header_len) in [(0x110, 0x40), (0x150, 0x40), (0x151, 0x7C)] {
+            let file = old_vgm(version, header_len, &[(0x0C, 3_579_545)], &SN_STREAM);
+            assert!(!file.header.has_volume_modifier_slot(), "{version:#X}");
+            let mut upgraded = upgrade_for_volume_modifier(&file)
+                .unwrap()
+                .expect("it had no slot");
+            assert_eq!(upgraded.header.version(), UPGRADE_CEILING);
+            assert!(upgraded.header.set_volume_modifier(0x20), "{version:#X}");
+        }
+    }
+
+    #[test]
+    fn a_short_1_60_header_cannot_be_given_a_modifier_slot() {
+        let file = old_vgm(0x160, 0x40, &[(0x0C, 3_579_545)], &SN_STREAM);
+        let error = upgrade_for_volume_modifier(&file).unwrap_err();
+        assert!(error.to_string().contains("0x40"), "{error}");
     }
 
     #[test]
