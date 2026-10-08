@@ -49,6 +49,7 @@ impl VgmStudioApp {
             EditAction::Redo => self.on_redo(),
             EditAction::SaveGd3(tag) => self.editor.set_gd3_tag(*tag),
             EditAction::SaveVgmMetadata {
+                version,
                 loop_point,
                 loop_end,
                 loop_base,
@@ -56,6 +57,7 @@ impl VgmStudioApp {
                 volume_modifier,
             } => {
                 self.on_save_vgm_metadata(
+                    version,
                     loop_point,
                     loop_end,
                     loop_base,
@@ -221,6 +223,7 @@ impl VgmStudioApp {
 
     fn on_save_vgm_metadata(
         &mut self,
+        version: u32,
         loop_point: Option<usize>,
         loop_end: Option<usize>,
         loop_base: u8,
@@ -228,6 +231,7 @@ impl VgmStudioApp {
         volume_modifier: u8,
     ) {
         let outcome = self.editor.set_vgm_metadata(
+            Some(version),
             loop_point,
             loop_end,
             loop_base,
@@ -249,8 +253,11 @@ impl VgmStudioApp {
             ));
         }
         if !outcome.loop_dropped && outcome.refused.is_none() {
-            self.status = match &outcome.upgraded_from {
-                Some(version) => crate::strings::app_status_vgm_metadata_upgraded(version),
+            self.status = match &outcome.version_changed_from {
+                Some(was) => crate::strings::app_status_vgm_version_changed(
+                    &vgms_core::vgm::header::format_version(version),
+                    was,
+                ),
                 None => crate::strings::APP_STATUS_VGM_METADATA_UPDATED.to_owned(),
             };
         }

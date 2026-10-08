@@ -11,8 +11,9 @@
 //! [`VgmHeader::has_volume_modifier_slot`](vgms_core::vgm::header::VgmHeader::has_volume_modifier_slot)).
 //! A file whose header stops short -- every pre-1.50 file, and a 1.50+ one whose
 //! data starts early -- has nowhere players look, and `--old-versions` decides
-//! what happens to it: `upgrade` (the default) restamps it as v1.60 through
-//! [`upgrade_for_volume_modifier`], which refuses -- and the file is reported
+//! what happens to it: `upgrade` (the default) makes room through
+//! [`upgrade_for_volume_modifier`] -- restamping a pre-1.50 file as v1.60, and
+//! only growing the header of a later one -- which refuses -- and the file is reported
 //! and left alone -- if the upgrade would change how it plays; `skip` leaves it
 //! as it is. Unity (`0x00`) is what such a file already plays at, so it needs
 //! no upgrade.
@@ -54,9 +55,9 @@ pub struct Args {
     pub suffix: Option<String>,
     /// What to do with a file whose header is too short for players to read
     /// the modifier (every file before VGM v1.50, and a later one whose data
-    /// starts before 0x7D): `upgrade` restamps it as v1.60 (growing the header,
-    /// and only when the file plays exactly as before), `skip` leaves it as it
-    /// is.
+    /// starts before 0x7D): `upgrade` grows the header to hold it, restamping
+    /// a pre-1.50 file as v1.60 (and only when the file plays exactly as
+    /// before), `skip` leaves it as it is.
     #[arg(long, value_enum, default_value_t = OldVersions::Upgrade)]
     pub old_versions: OldVersions,
 }
@@ -64,7 +65,7 @@ pub struct Args {
 /// The `--old-versions` policy, shared with `replaygain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OldVersions {
-    /// Upgrade the file to v1.60 so the modifier takes effect.
+    /// Upgrade the file's header so the modifier takes effect.
     Upgrade,
     /// Leave the file untouched.
     Skip,
@@ -75,7 +76,8 @@ pub enum OldVersions {
 pub(crate) enum Prepared {
     /// Ready to take the modifier.
     Ready(VgmFile),
-    /// Upgraded from the version given (e.g. `"1.10"`), so that it can.
+    /// Upgraded so that it can, with what was done (e.g. `"upgraded from
+    /// v1.10 to v1.60"`).
     Upgraded(VgmFile, String),
     /// Too short to hold it, and left alone under `skip`; its version.
     Skipped(String),
@@ -95,7 +97,17 @@ pub(crate) fn prepare(file: VgmFile, modifier: u8, policy: OldVersions) -> Resul
     match policy {
         OldVersions::Skip => Ok(Prepared::Skipped(version)),
         OldVersions::Upgrade => match upgrade_for_volume_modifier(&file) {
-            Ok(Some(upgraded)) => Ok(Prepared::Upgraded(upgraded, version)),
+            Ok(Some(upgraded)) => {
+                let note = if upgraded.header.version() == file.header.version() {
+                    format!("v{version} header grown to hold it")
+                } else {
+                    format!(
+                        "upgraded from v{version} to v{}",
+                        upgraded.header.version_string()
+                    )
+                };
+                Ok(Prepared::Upgraded(upgraded, note))
+            }
             Ok(None) => Ok(Prepared::Ready(file)),
             Err(error) => bail!("v{version} cannot be upgraded: {error}; left unchanged"),
         },
@@ -126,13 +138,8 @@ pub fn run(args: &Args) -> Result<()> {
     let mut failures = 0usize;
     for input in &args.inputs {
         match apply_one(input, modifier, args.suffix.as_deref(), args.old_versions) {
-            Ok(Applied::Written {
-                output,
-                upgraded_from,
-            }) => {
-                let note = upgraded_from
-                    .map(|version| format!(", upgraded from v{version} to v1.60"))
-                    .unwrap_or_default();
+            Ok(Applied::Written { output, upgrade }) => {
+                let note = upgrade.map(|note| format!(", {note}")).unwrap_or_default();
                 println!(
                     "{} -> {}: volume modifier {modifier:#04X} ({factor:.2}x){note}",
                     input.display(),
@@ -172,11 +179,10 @@ fn resolve_modifier(args: &Args) -> Result<u8> {
 
 /// What [`apply_one`] did with a file.
 enum Applied {
-    /// Written to `output`, after an upgrade from `upgraded_from` if it needed
-    /// one.
+    /// Written to `output`, after the upgrade described if it needed one.
     Written {
         output: PathBuf,
-        upgraded_from: Option<String>,
+        upgrade: Option<String>,
     },
     /// Left alone under `--old-versions skip`.
     Skipped { version: String },
@@ -192,17 +198,14 @@ fn apply_one(
     policy: OldVersions,
 ) -> Result<Applied> {
     let (name, file) = read_vgm(input, "volume")?;
-    let (file, upgraded_from) = match prepare(file, modifier, policy)? {
+    let (file, upgrade) = match prepare(file, modifier, policy)? {
         Prepared::Ready(file) => (file, None),
-        Prepared::Upgraded(file, version) => (file, Some(version)),
+        Prepared::Upgraded(file, note) => (file, Some(note)),
         Prepared::Skipped(version) => return Ok(Applied::Skipped { version }),
     };
     let output = output_path(input, suffix);
     save_with_modifier(file, &name, modifier, &output)?;
-    Ok(Applied::Written {
-        output,
-        upgraded_from,
-    })
+    Ok(Applied::Written { output, upgrade })
 }
 
 /// Reads `input` as a VGM (or VGZ), returning its file name alongside it. A DRO,

@@ -147,7 +147,7 @@ pub(crate) const APP_CONFIRM_PACK_CLOSE_BODY: &str =
 pub(crate) const APP_CONFIRM_EXPORT_TITLE: &str = "Export anyway?";
 pub(crate) const APP_CONFIRM_DELETE_SCREENSHOT_TITLE: &str = "Delete screenshot?";
 
-pub(crate) const APP_VGM_FIELDS_REFUSED_TITLE: &str = "Header fields not applied";
+pub(crate) const APP_VGM_FIELDS_REFUSED_TITLE: &str = "VGM version not applied";
 pub(crate) const APP_LOOP_CLEARED_TITLE: &str = "Loop point cleared";
 pub(crate) const APP_LOOP_CLEARED_BODY: &str =
     "The loop start was past the end of the song and has been cleared.";
@@ -396,18 +396,17 @@ pub(crate) fn app_status_loop_candidates(count: impl std::fmt::Display) -> Strin
     format!("Found {count} loop candidate(s).")
 }
 
-/// The status after the VGM header dialog's fields needed the file upgraded to
-/// hold them.
-pub(crate) fn app_status_vgm_metadata_upgraded(from: &str) -> String {
-    format!("Updated VGM metadata (upgraded from v{from} to v1.60 to hold it).")
+/// The status after the VGM header dialog restamped the file's version.
+pub(crate) fn app_status_vgm_version_changed(now: &str, was: &str) -> String {
+    format!("Updated VGM metadata: now v{now} (was v{was}).")
 }
 
-/// The alert when the VGM header dialog's loop counts or volume modifier had
-/// nowhere to go.
+/// The alert when the VGM header dialog's version, or room for its loop counts
+/// and volume modifier, could not be given.
 pub(crate) fn app_vgm_fields_refused(why: &str) -> String {
     format!(
-        "Some fields were left unchanged: this file's header stops before the loop \
-         counts or volume modifier, so players would not read them, and {why}."
+        "The VGM version, loop base, loop modifier and volume modifier were left \
+         unchanged: {why}. The loop points were still applied."
     )
 }
 
@@ -793,6 +792,22 @@ pub(crate) fn find_loop_quality_help(shape: &str, match_len: usize) -> String {
 // ============================================================================
 // dialogs/vgm_metadata.rs
 // ============================================================================
+
+pub(crate) const VGM_METADATA_VERSION_HINT: &str = "The VGM version the file declares. Save restamps it; a version too old for \
+     the file's chips or commands cannot be chosen";
+
+/// The hover on a version the picker will not let the file be written as.
+pub(crate) fn vgm_metadata_version_blocked(why: &str) -> String {
+    format!("Not available: {why}")
+}
+
+/// The hover on a field the chosen version predates.
+pub(crate) fn vgm_metadata_field_needs(since: u32) -> String {
+    format!(
+        "Needs VGM v{} or later; saved as 0 at this version",
+        vgms_core::vgm::header::format_version(since)
+    )
+}
 
 pub(crate) const VGM_METADATA_MEASURE_HINT: &str =
     "Measure the song's peak and suggest a modifier that brings it to full scale";

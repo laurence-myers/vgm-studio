@@ -89,6 +89,8 @@ pub enum EditAction {
     Redo,
     SaveGd3(Box<Gd3Tag>),
     SaveVgmMetadata {
+        /// The version to restamp the file as (its own to keep it).
+        version: u32,
         loop_point: Option<usize>,
         /// Exclusive; `None` for the end of the song.
         loop_end: Option<usize>,

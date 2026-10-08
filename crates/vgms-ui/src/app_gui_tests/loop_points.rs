@@ -567,8 +567,9 @@ fn shift_brackets_the_loop_with_the_two_mouse_buttons() {
     assert_eq!(waveform_action(7, 500, true, false), None);
 }
 
-/// An SN76489 VGM declaring `version` with its data at `header_len`.
-fn sized_vgm(version: u32, header_len: usize) -> vgms_core::VgmFile {
+/// An SN76489 VGM declaring `version`, its data at `header_len`, with `stream`
+/// as its commands.
+fn sized_vgm(version: u32, header_len: usize, stream: &[u8]) -> vgms_core::VgmFile {
     fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -579,16 +580,19 @@ fn sized_vgm(version: u32, header_len: usize) -> vgms_core::VgmFile {
         put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
     }
     put_u32(&mut bytes, 0x0C, 3_579_545); // SN76489 clock
-    bytes.extend_from_slice(&[0x50, 0x9F, 0x62, 0x50, 0xBF, 0x62, 0x66]);
+    bytes.extend_from_slice(stream);
     let eof = bytes.len();
     put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
     vgms_core::vgm::file::read("old.vgm", &bytes).unwrap()
 }
 
-fn save_volume_modifier(harness: &mut Harness<'static, VgmStudioApp>, volume_modifier: u8) {
+const SN_STREAM: [u8; 7] = [0x50, 0x9F, 0x62, 0x50, 0xBF, 0x62, 0x66];
+
+fn save_version(harness: &mut Harness<'static, VgmStudioApp>, version: u32, volume_modifier: u8) {
     act(
         harness,
         Action::Edit(EditAction::SaveVgmMetadata {
+            version,
             loop_point: None,
             loop_end: None,
             loop_base: 0,
@@ -599,14 +603,14 @@ fn save_volume_modifier(harness: &mut Harness<'static, VgmStudioApp>, volume_mod
 }
 
 #[test]
-fn a_volume_modifier_on_an_old_header_upgrades_it_and_says_so() {
-    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x110, 0x40));
-    save_volume_modifier(&mut harness, 0x20);
+fn raising_the_version_from_the_dialog_says_so() {
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x110, 0x40, &SN_STREAM));
+    save_version(&mut harness, 0x160, 0x20);
 
     assert!(harness.state().alerts.is_empty());
     assert_eq!(
         harness.state().status,
-        "Updated VGM metadata (upgraded from v1.10 to v1.60 to hold it)."
+        "Updated VGM metadata: now v1.60 (was v1.10)."
     );
     let file = harness.state().editor.vgm().expect("a VGM");
     assert_eq!(file.header.version(), 0x160);
@@ -614,20 +618,48 @@ fn a_volume_modifier_on_an_old_header_upgrades_it_and_says_so() {
 }
 
 #[test]
-fn a_volume_modifier_with_nowhere_to_go_raises_an_alert() {
-    // v1.60 already, data at 0x40: no upgrade reaches 0x7C.
-    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x160, 0x40));
-    save_volume_modifier(&mut harness, 0x20);
+fn a_version_the_file_cannot_take_raises_an_alert() {
+    // `0x41 xx` grows an operand at 1.60, so this 1.51 file cannot cross it.
+    let stream = [0x41, 0x00, 0x50, 0x9F, 0x62, 0x66];
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x151, 0x80, &stream));
+    save_version(&mut harness, 0x160, 0x20);
 
     assert_eq!(harness.state().alerts.len(), 1, "reported, not swallowed");
+    let file = harness.state().editor.vgm().unwrap();
+    assert_eq!(file.header.version(), 0x151);
+    assert_eq!(file.header.volume_modifier(), 0);
+}
+
+#[test]
+fn the_dialogs_version_picker_restamps_the_file_on_save() {
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x151, 0x80, &SN_STREAM));
+    act(&mut harness, Action::Edit(EditAction::OpenVgmMetadata));
+    harness.run();
+
+    // A closed combo reports its selection as its value; it opens on the
+    // file's own version.
+    harness.get_by_value("1.51 (current)").click();
+    harness.run();
+    // Popup items take an accesskit pick (see the theme picker's test), which
+    // leaves the popup open; the row caption beside it dismisses it.
+    harness.get_by_label("1.71").click_accesskit();
+    harness.run();
+    harness.get_by_label("VGM version:").click();
+    harness.run();
+    harness.get_by_value("1.71");
+    harness.get_by_label("Save").click();
+    harness.run();
+
+    assert!(
+        harness.state().dialogs.vgm_metadata.is_none(),
+        "saved and closed"
+    );
     assert_eq!(
-        harness
-            .state()
-            .editor
-            .vgm()
-            .unwrap()
-            .header
-            .volume_modifier(),
-        0
+        harness.state().editor.vgm().unwrap().header.version(),
+        0x171
+    );
+    assert_eq!(
+        harness.state().status,
+        "Updated VGM metadata: now v1.71 (was v1.51)."
     );
 }

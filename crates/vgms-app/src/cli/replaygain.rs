@@ -19,8 +19,10 @@
 //! v1.51 file with a full header takes it as it is. One whose header stops
 //! short -- every pre-1.50 file, and a later one whose data starts early -- is
 //! what `--old-versions` is for, as in `vgmstudio volume`: `upgrade` (the
-//! default) restamps it as v1.60 through
-//! [`vgms_core::vgm::version::upgrade_for_volume_modifier`], which refuses --
+//! default) makes room through
+//! [`vgms_core::vgm::version::upgrade_for_volume_modifier`] -- restamping a
+//! pre-1.50 file as v1.60, and only growing the header of a later one -- which
+//! refuses --
 //! and the file is reported and left alone -- if the upgrade would change how it
 //! plays; `skip` leaves it as it is. Such a file is measured either way, so it
 //! still sets the album peak when it is the loudest.
@@ -59,9 +61,10 @@ pub struct Args {
     pub dry_run: bool,
     /// What to do with a file whose header is too short for players to read
     /// the modifier (every file before VGM v1.50, and a later one whose data
-    /// starts before 0x7D): `upgrade` restamps it as v1.60 (growing the header,
-    /// and only when the file plays exactly as before), `skip` leaves it as it
-    /// is. Either way it still counts toward the album peak.
+    /// starts before 0x7D): `upgrade` grows the header to hold it, restamping
+    /// a pre-1.50 file as v1.60 (and only when the file plays exactly as
+    /// before), `skip` leaves it as it is. Either way it still counts toward the
+    /// album peak.
     #[arg(long, value_enum, default_value_t = OldVersions::Upgrade)]
     pub old_versions: OldVersions,
 }
@@ -163,9 +166,9 @@ fn run_with(args: &Args, sample_rate: u32, resampling: ResampleMode) -> Result<(
             args.old_versions,
         ) {
             Ok(Prepared::Ready(file)) => (file, String::new()),
-            Ok(Prepared::Upgraded(file, version)) => {
+            Ok(Prepared::Upgraded(file, note)) => {
                 upgraded += 1;
-                (file, format!(", upgraded from v{version}"))
+                (file, format!(", {note}"))
             }
             Ok(Prepared::Skipped(version)) => {
                 println!("{level}, v{version} header has no room for the modifier; skipped");
@@ -197,7 +200,7 @@ fn run_with(args: &Args, sample_rate: u32, resampling: ResampleMode) -> Result<(
         plural(changed)
     );
     if upgraded > 0 {
-        summary.push_str(&format!(", {upgraded} upgraded to v1.60"));
+        summary.push_str(&format!(", {upgraded} upgraded to hold it"));
     }
     if skipped > 0 {
         summary.push_str(&format!(", {skipped} with no room for it skipped"));
@@ -388,7 +391,15 @@ mod tests {
 
         run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
 
-        assert_eq!(version_of(&old), 0x160, "upgraded to carry the modifier");
+        // A v1.51 header only grows to carry the modifier; its version holds.
+        assert_eq!(version_of(&old), 0x151);
+        assert_eq!(
+            vgms_core::vgm::file::read("x.vgm", &std::fs::read(&old).unwrap())
+                .unwrap()
+                .header
+                .data_start(),
+            0x80
+        );
         assert_eq!(modifier_of(&old), modifier_of(&current));
         assert_ne!(modifier_of(&old), 0x00);
         // The synthesised header is v1.51 and runs to 0x80, which players read

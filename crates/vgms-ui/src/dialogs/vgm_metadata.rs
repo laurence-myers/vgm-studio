@@ -5,6 +5,13 @@
 //! - The loop length in samples is derived from the loop point, so it is
 //!   displayed read-only rather than edited.
 //! - Save applies the metadata, and invalid input gets an error box.
+//! - The VGM version is shown and can be changed. A version the file cannot be
+//!   written as -- below what its chips or commands need -- is listed but
+//!   disabled, with the reason on hover ([`version::retarget_blockers`]). A
+//!   field the chosen version predates is disabled and saved as zero.
+
+use vgms_core::vgm::header::format_version;
+use vgms_core::vgm::version::{self, LOOP_BASE_SINCE, LOOP_MODIFIER_SINCE, VOLUME_MODIFIER_SINCE};
 
 use crate::action::{Action, EditAction, MixerAction, UiAction};
 use crate::theme::{Palette, bevel};
@@ -33,8 +40,57 @@ fn parse_pos(text: &str) -> Option<usize> {
     usize::from_str_radix(digits, 16).ok()
 }
 
+/// One entry in the version picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VersionChoice {
+    version: u32,
+    /// Why the file cannot be written as this version; `None` when it can.
+    blocked: Option<String>,
+}
+
+/// The versions the picker lists for a file declaring `current`: every one the
+/// spec defines from the writer's floor up, plus `current` itself if it is older
+/// (a pre-1.50 file can keep its version, but not be brought down to another
+/// pre-1.50 one -- this app never shrinks a header). `blocked` says why each is
+/// unavailable; the file's own version never is.
+fn version_choices(current: u32, blocked: impl Fn(u32) -> Vec<String>) -> Vec<VersionChoice> {
+    let mut versions: Vec<u32> = version::KNOWN_VERSIONS
+        .into_iter()
+        .filter(|&known| known >= version::FLOOR)
+        .collect();
+    if !versions.contains(&current) {
+        versions.push(current);
+        versions.sort_unstable();
+    }
+    versions
+        .into_iter()
+        .map(|version| VersionChoice {
+            version,
+            blocked: (version != current)
+                .then(|| blocked(version))
+                .filter(|why| !why.is_empty())
+                .map(|why| why.join("; ")),
+        })
+        .collect()
+}
+
+/// A version as the picker shows it: `"1.51"`, or `"1.51 (current)"` for the
+/// one the file declares.
+fn version_label(version: u32, current: u32) -> String {
+    if version == current {
+        format!("{} (current)", format_version(version))
+    } else {
+        format_version(version)
+    }
+}
+
 #[derive(Debug)]
 pub struct VgmMetadataDialog {
+    /// The version the file declares, for the picker's "(current)" mark.
+    current_version: u32,
+    /// The version Save restamps the file as.
+    version: u32,
+    versions: Vec<VersionChoice>,
     loop_point: String,
     loop_end: String,
     loop_base: String,
@@ -70,7 +126,11 @@ impl VgmMetadataDialog {
             elapsed = elapsed.saturating_add(stream.wait_samples(index));
             prefix.push(elapsed);
         }
+        let current = file.header.version();
+        let versions = version_choices(current, |to| version::retarget_blockers(file, to));
         let mut dialog = Self::from_fields(
+            current,
+            versions,
             file.loop_index(),
             file.loop_end_index(),
             file.header.loop_base(),
@@ -86,7 +146,10 @@ impl VgmMetadataDialog {
         Some(dialog)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_fields(
+        current_version: u32,
+        versions: Vec<VersionChoice>,
         loop_point: Option<usize>,
         loop_end: Option<usize>,
         loop_base: u8,
@@ -96,6 +159,9 @@ impl VgmMetadataDialog {
         samples_prefix: Vec<u32>,
     ) -> Self {
         Self {
+            current_version,
+            version: current_version,
+            versions,
             loop_point: loop_point.map_or_else(String::new, format_pos),
             loop_end: loop_end.map_or_else(String::new, format_pos),
             loop_base: loop_base.to_string(),
@@ -172,6 +238,33 @@ impl VgmMetadataDialog {
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
+                        ui.label("VGM version:");
+                        crate::theme::style_dropdown(ui, palette);
+                        egui::ComboBox::from_id_salt("vgm-meta-version")
+                            .selected_text(version_label(self.version, self.current_version))
+                            .show_ui(ui, |ui| {
+                                for choice in &self.versions {
+                                    let label = version_label(choice.version, self.current_version);
+                                    let item = ui.add_enabled(
+                                        choice.blocked.is_none(),
+                                        egui::Button::selectable(
+                                            self.version == choice.version,
+                                            label,
+                                        ),
+                                    );
+                                    if let Some(why) = &choice.blocked {
+                                        item.on_disabled_hover_text(
+                                            crate::strings::vgm_metadata_version_blocked(why),
+                                        );
+                                    } else if item.clicked() {
+                                        self.version = choice.version;
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text(crate::strings::VGM_METADATA_VERSION_HINT);
+                        ui.end_row();
+
                         ui.label("Loop start (Pos., hex):");
                         ui.add(
                             super::wrapping_edit(&mut self.loop_point, palette, FIELD_WIDTH, 1)
@@ -196,14 +289,27 @@ impl VgmMetadataDialog {
                         );
                         ui.end_row();
 
-                        for (label, value) in [
-                            ("Loop base:", &mut self.loop_base),
-                            ("Loop modifier:", &mut self.loop_modifier),
+                        let version = self.version;
+                        for (label, value, since) in [
+                            ("Loop base:", &mut self.loop_base, LOOP_BASE_SINCE),
+                            (
+                                "Loop modifier:",
+                                &mut self.loop_modifier,
+                                LOOP_MODIFIER_SINCE,
+                            ),
                         ] {
                             ui.label(label);
-                            super::text_field(ui, palette, value, FIELD_WIDTH);
+                            ui.add_enabled_ui(version >= since, |ui| {
+                                super::text_field(ui, palette, value, FIELD_WIDTH)
+                                    .on_disabled_hover_text(
+                                        crate::strings::vgm_metadata_field_needs(since),
+                                    );
+                            });
                             ui.end_row();
                         }
+                        let volume_allowed = version >= VOLUME_MODIFIER_SINCE;
+                        let volume_hint =
+                            crate::strings::vgm_metadata_field_needs(VOLUME_MODIFIER_SINCE);
 
                         // Volume modifier gets a "Measure" button that scans and
                         // fills it from the song's peak, a "From measured" button
@@ -211,39 +317,47 @@ impl VgmMetadataDialog {
                         // prior scan) without re-scanning, and a live gloss of what
                         // the byte means.
                         ui.label("Volume modifier:");
-                        ui.horizontal(|ui| {
-                            super::text_field(ui, palette, &mut self.volume_modifier, 70.0);
-                            if bevel::button(ui, palette, "Measure")
-                                .on_hover_text(crate::strings::VGM_METADATA_MEASURE_HINT)
-                                .clicked()
-                            {
-                                actions.push(Action::Mixer(MixerAction::MeasureVolumeModifier));
-                            }
-                            ui.add_enabled_ui(self.measured.is_some(), |ui| {
-                                if bevel::button(ui, palette, "From measured")
-                                    .on_hover_text(crate::strings::VGM_METADATA_FROM_MEASURED_HINT)
+                        ui.add_enabled_ui(volume_allowed, |ui| {
+                            ui.horizontal(|ui| {
+                                super::text_field(ui, palette, &mut self.volume_modifier, 70.0)
+                                    .on_disabled_hover_text(&volume_hint);
+                                if bevel::button(ui, palette, "Measure")
+                                    .on_hover_text(crate::strings::VGM_METADATA_MEASURE_HINT)
                                     .clicked()
-                                    && let Some(peak) = self.measured
                                 {
-                                    self.set_modifier_from_peak(peak);
+                                    actions.push(Action::Mixer(MixerAction::MeasureVolumeModifier));
                                 }
-                            });
-                            ui.label(self.volume_modifier_readout());
+                                ui.add_enabled_ui(self.measured.is_some(), |ui| {
+                                    if bevel::button(ui, palette, "From measured")
+                                        .on_hover_text(
+                                            crate::strings::VGM_METADATA_FROM_MEASURED_HINT,
+                                        )
+                                        .clicked()
+                                        && let Some(peak) = self.measured
+                                    {
+                                        self.set_modifier_from_peak(peak);
+                                    }
+                                });
+                                ui.label(self.volume_modifier_readout());
+                            })
                         });
                         ui.end_row();
 
                         // An alternative way in: type a linear multiplier and
                         // floor it onto the ladder, rather than the raw byte above.
                         ui.label("Volume multiplier:");
-                        ui.horizontal(|ui| {
-                            super::text_field(ui, palette, &mut self.volume_multiplier, 70.0);
-                            ui.label("\u{00d7}");
-                            if bevel::button(ui, palette, "Apply")
-                                .on_hover_text(crate::strings::VGM_METADATA_MULTIPLIER_HINT)
-                                .clicked()
-                            {
-                                self.apply_multiplier();
-                            }
+                        ui.add_enabled_ui(volume_allowed, |ui| {
+                            ui.horizontal(|ui| {
+                                super::text_field(ui, palette, &mut self.volume_multiplier, 70.0)
+                                    .on_disabled_hover_text(&volume_hint);
+                                ui.label("\u{00d7}");
+                                if bevel::button(ui, palette, "Apply")
+                                    .on_hover_text(crate::strings::VGM_METADATA_MULTIPLIER_HINT)
+                                    .clicked()
+                                {
+                                    self.apply_multiplier();
+                                }
+                            })
                         });
                         ui.end_row();
                     });
@@ -298,10 +412,19 @@ impl VgmMetadataDialog {
             (Some(_), Some(end)) => (end < self.song_len).then_some(end),
         };
 
+        // A field the chosen version predates is disabled, so whatever it still
+        // shows is neither checked nor kept: it saves as zero.
+        let field = |text: &str, since: u32| {
+            if self.version >= since {
+                text.trim().parse::<u8>()
+            } else {
+                Ok(0)
+            }
+        };
         let parsed = (
-            self.loop_base.trim().parse::<u8>(),
-            self.loop_modifier.trim().parse::<u8>(),
-            self.volume_modifier.trim().parse::<u8>(),
+            field(&self.loop_base, LOOP_BASE_SINCE),
+            field(&self.loop_modifier, LOOP_MODIFIER_SINCE),
+            field(&self.volume_modifier, VOLUME_MODIFIER_SINCE),
         );
         let (Ok(loop_base), Ok(loop_modifier), Ok(volume_modifier)) = parsed else {
             actions.push(Action::Ui(UiAction::Alert {
@@ -312,6 +435,7 @@ impl VgmMetadataDialog {
         };
 
         actions.push(Action::Edit(EditAction::SaveVgmMetadata {
+            version: self.version,
             loop_point,
             loop_end,
             loop_base,
@@ -366,6 +490,9 @@ mod tests {
     /// `100 - prefix[index]`.
     fn dialog() -> VgmMetadataDialog {
         VgmMetadataDialog {
+            current_version: 0x171,
+            version: 0x171,
+            versions: version_choices(0x171, |_| Vec::new()),
             loop_point: String::new(),
             loop_end: String::new(),
             loop_base: "0".to_owned(),
@@ -401,8 +528,17 @@ mod tests {
 
     #[test]
     fn for_fields_seeds_the_loop_fields_in_hex() {
-        let dialog =
-            VgmMetadataDialog::from_fields(Some(0x2A), Some(0x30), 0, 0, 0, 0x40, vec![0; 0x41]);
+        let dialog = VgmMetadataDialog::from_fields(
+            0x151,
+            Vec::new(),
+            Some(0x2A),
+            Some(0x30),
+            0,
+            0,
+            0,
+            0x40,
+            vec![0; 0x41],
+        );
         assert_eq!(dialog.loop_point, "0x002A");
         assert_eq!(dialog.loop_end, "0x0030");
     }
@@ -553,5 +689,98 @@ mod tests {
         assert_eq!(dialog.loop_samples_display(), "(invalid)");
         dialog.loop_point = "x".to_owned();
         assert_eq!(dialog.loop_samples_display(), "(invalid)");
+    }
+
+    #[test]
+    fn the_picker_lists_every_writable_version_and_keeps_an_older_current_one() {
+        let listed = |current| -> Vec<u32> {
+            version_choices(current, |_| Vec::new())
+                .into_iter()
+                .map(|choice| choice.version)
+                .collect()
+        };
+        assert_eq!(
+            listed(0x171),
+            [0x150, 0x151, 0x160, 0x161, 0x170, 0x171, 0x172]
+        );
+        // A pre-1.50 file can stay as it is, but never go to another old one.
+        assert_eq!(
+            listed(0x110),
+            [0x110, 0x150, 0x151, 0x160, 0x161, 0x170, 0x171, 0x172]
+        );
+    }
+
+    #[test]
+    fn a_version_too_old_for_the_chips_is_listed_but_blocked() {
+        // An OPL2 file at 1.71: the YM3812 needs 1.51.
+        let mut bytes = vgms_core::vgm::io::synthesise_header();
+        bytes[0x08..0x0C].copy_from_slice(&0x171u32.to_le_bytes());
+        bytes[0x50..0x54].copy_from_slice(&3_579_545u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x5A, 0x20, 0x01, 0x66]);
+        let eof = (bytes.len() - 4) as u32;
+        bytes[0x04..0x08].copy_from_slice(&eof.to_le_bytes());
+        let file = vgms_core::vgm::file::read("x.vgm", &bytes).unwrap();
+
+        let dialog = VgmMetadataDialog::for_vgm(&file, None).unwrap();
+        assert_eq!(dialog.version, 0x171, "it opens on the file's own version");
+        let blocked: Vec<(u32, bool)> = dialog
+            .versions
+            .iter()
+            .map(|choice| (choice.version, choice.blocked.is_some()))
+            .collect();
+        assert_eq!(
+            blocked,
+            [
+                (0x150, true),
+                (0x151, false),
+                (0x160, false),
+                (0x161, false),
+                (0x170, false),
+                (0x171, false),
+                (0x172, false),
+            ]
+        );
+        let why = dialog.versions[0].blocked.as_deref().unwrap();
+        assert!(why.contains("YM3812"), "{why}");
+    }
+
+    #[test]
+    fn fields_the_version_predates_save_as_zero_and_skip_validation() {
+        let mut dialog = dialog();
+        dialog.loop_base = "2".to_owned();
+        dialog.loop_modifier = "3".to_owned();
+        dialog.volume_modifier = "not a byte".to_owned();
+        // 1.50: no loop counts at all; the volume modifier is allowed, so the
+        // bad byte is still caught.
+        dialog.version = 0x150;
+        let mut actions = Vec::new();
+        assert!(!dialog.save(&mut actions), "the volume byte is checked");
+
+        dialog.volume_modifier = "32".to_owned();
+        actions.clear();
+        assert!(dialog.save(&mut actions));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Edit(EditAction::SaveVgmMetadata {
+                version: 0x150,
+                loop_base: 0,
+                loop_modifier: 0,
+                volume_modifier: 32,
+                ..
+            })]
+        ));
+
+        // 1.51 brings the loop modifier back, still not the loop base.
+        dialog.version = 0x151;
+        actions.clear();
+        assert!(dialog.save(&mut actions));
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Edit(EditAction::SaveVgmMetadata {
+                loop_base: 0,
+                loop_modifier: 3,
+                ..
+            })]
+        ));
     }
 }

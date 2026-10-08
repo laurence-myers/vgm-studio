@@ -77,24 +77,32 @@ fn chips_version(header: &VgmHeader) -> u32 {
         .unwrap_or(0)
 }
 
-/// The version the header's non-zero fields need.
+/// The first version whose files may carry a volume modifier (`0x7C`).
 ///
-/// The volume modifier is taken at 1.50, not the 1.60 the spec lists it under,
-/// because that is where players start reading it: VGMPlay and libvgm honour
-/// `0x7C` in any 1.50+ header long enough to hold it (see
-/// [`VgmHeader::has_volume_modifier_slot`]), and this app writes it in place
-/// there. Holding it at 1.60 would have the audit flag every such file the
-/// moment it was levelled.
+/// 1.50, not the 1.60 the spec lists it under, because that is where players
+/// start reading it: VGMPlay and libvgm honour `0x7C` in any 1.50+ header long
+/// enough to hold it (see [`VgmHeader::has_volume_modifier_slot`]), and this
+/// app writes it in place there. Holding it at 1.60 would have the audit flag
+/// every such file the moment it was levelled.
+pub const VOLUME_MODIFIER_SINCE: u32 = FLOOR;
+
+/// The first version whose files may carry a loop modifier (`0x7F`).
+pub const LOOP_MODIFIER_SINCE: u32 = 0x0000_0151;
+
+/// The first version whose files may carry a loop base (`0x7E`).
+pub const LOOP_BASE_SINCE: u32 = 0x0000_0160;
+
+/// The version the header's non-zero fields need.
 fn fields_version(header: &VgmHeader) -> u32 {
     let mut version = 0;
     if header.volume_modifier() != 0 {
-        version = version.max(FLOOR);
+        version = version.max(VOLUME_MODIFIER_SINCE);
     }
     if header.loop_modifier() != 0 {
-        version = version.max(0x0000_0151);
+        version = version.max(LOOP_MODIFIER_SINCE);
     }
     if header.loop_base() != 0 {
-        version = version.max(0x0000_0160);
+        version = version.max(LOOP_BASE_SINCE);
     }
     if header.extra().is_some() {
         version = version.max(0x0000_0170);
@@ -186,21 +194,114 @@ pub fn blockers(header: &VgmHeader, stream: Option<&VgmStream>, version: u32) ->
     blockers
 }
 
-/// The newest version [`upgrade`] will stamp: the one the volume modifier
-/// arrived in. Later versions grow the header past `0x80` and give its new
-/// fields meanings an upgrade would have to reason about one by one.
+/// Every version the spec defines, oldest first.
+pub const KNOWN_VERSIONS: [u32; 10] = [
+    0x0000_0100,
+    0x0000_0101,
+    0x0000_0110,
+    0x0000_0150,
+    0x0000_0151,
+    0x0000_0160,
+    0x0000_0161,
+    0x0000_0170,
+    0x0000_0171,
+    0x0000_0172,
+];
+
+/// The newest version [`retarget`] stamps: the newest the spec defines.
+///
+/// Nothing above 1.60 changes how a player reads a file it already has: the
+/// reference's version checks stop at 1.50 (`ReadVGMHeader`; libvgm's
+/// `vgmplayer.cpp` adds a `<= 1.50` Project2612 fix and a 1.50 hard stop), and
+/// the stream's one width change is at 1.60. Later versions only *add* fields,
+/// which a header ending before them leaves at zero.
+pub const RETARGET_CEILING: u32 = 0x0000_0172;
+
+/// The version the volume modifier arrived in by the spec, and the one
+/// [`upgrade_for_volume_modifier`] raises a pre-1.50 file to -- where a
+/// spec-strict player will honour the field too, not just the reference.
 pub const UPGRADE_CEILING: u32 = 0x0000_0160;
 
 /// The header size every version from 1.51 up to [`UPGRADE_CEILING`] defines:
-/// fields run to the loop modifier at `0x7F`.
-const UPGRADED_HEADER_SIZE: usize = 0x80;
+/// fields run to the loop modifier at `0x7F`. [`retarget`] grows a shorter
+/// header to it, so the loop counts and volume modifier always have a slot.
+const RETARGETED_HEADER_SIZE: usize = 0x80;
 
-/// Rewrites `file` as version `to`, so a field that version introduced -- the
-/// volume modifier, above all -- has a slot players will honour. `Ok(None)` when
-/// the file already declares `to` or later.
+/// The version at which the `0x41`-`0x4E` reserved commands grew from one
+/// operand to two (`0x40` is the Mikey write, which [`blockers`] already holds
+/// at 1.72).
+const RESERVED_WIDTH_VERSION: u32 = 0x0000_0160;
+
+/// What stops [`retarget`] writing `file` as `to`, *other than* the three
+/// header fields an editor sets alongside the version -- the loop base, loop
+/// modifier and volume modifier, which the caller clears when `to` predates
+/// them. Empty when it can.
 ///
-/// Raising a version is not just restamping it, because three things an old
-/// file means implicitly would otherwise change meaning:
+/// Cheap: it reads what the file declares and walks the stream once, without
+/// the serialise-and-compare [`retarget`] does, so it can mark every choice in
+/// a version picker. [`retarget`] stays the authority.
+#[must_use]
+pub fn retarget_blockers(file: &VgmFile, to: u32) -> Vec<String> {
+    let from = file.header.version();
+    if !(FLOOR..=RETARGET_CEILING).contains(&to) {
+        return vec![format!(
+            "only {} to {} can be written",
+            format_version(FLOOR),
+            format_version(RETARGET_CEILING)
+        )];
+    }
+    let mut why = Vec::new();
+    for chip in file.header.chips() {
+        if chip.kind.since_version() > to {
+            why.push(format!(
+                "{} needs {}",
+                chip.kind.name(),
+                format_version(chip.kind.since_version())
+            ));
+        }
+    }
+    if file.header.extra().is_some() && to < 0x0000_0170 {
+        why.push("its extra header needs 1.70".to_owned());
+    }
+    let Some(stream) = file.stream() else {
+        why.push("its command stream does not parse".to_owned());
+        return why;
+    };
+    if commands_version(stream) > to {
+        why.push(format!(
+            "a command needs {}",
+            format_version(commands_version(stream))
+        ));
+    }
+    let crosses = (from < RESERVED_WIDTH_VERSION) != (to < RESERVED_WIDTH_VERSION);
+    if crosses && uses_reserved_width_range(stream) {
+        why.push(format!(
+            "it uses a reserved 0x41-0x4E command, whose length changes at {}",
+            format_version(RESERVED_WIDTH_VERSION)
+        ));
+    }
+    why
+}
+
+/// Whether the stream holds any of the `0x41`-`0x4E` reserved commands.
+fn uses_reserved_width_range(stream: &VgmStream) -> bool {
+    (0..stream.len()).any(|index| {
+        matches!(
+            stream.get(index),
+            Some(VgmCommand::Raw {
+                opcode: 0x41..=0x4E
+            })
+        )
+    })
+}
+
+/// Rewrites `file` as version `to`, up or down, within `1.50..=`
+/// [`RETARGET_CEILING`]. The header is also grown to `0x80` if shorter, so
+/// the loop counts and volume modifier have slots players read -- which makes
+/// `to` equal to the file's own version a way to give a short header room.
+///
+/// A version is not just a stamp, because three things an old file means
+/// implicitly would otherwise change meaning on the way up:
 ///
 /// - **Header size.** A header shorter than `0x80` grows to it, zero-filled, and
 ///   the loop pointer moves with the data.
@@ -210,32 +311,39 @@ const UPGRADED_HEADER_SIZE: usize = 0x80;
 ///   a YM2612 or YM2151, which the reader works out from the stream; that
 ///   answer is written to the chip's own clock field.
 ///
-/// Rather than trust that list to be complete, the result is re-read and
+/// Going down, the header keeps its size; the file must need nothing above
+/// `to` ([`blockers`], fields included -- clear the loop counts and volume
+/// modifier first if `to` predates them).
+///
+/// Rather than trust any of that to be complete, the result is re-read and
 /// compared with the original -- same chips, chip settings, command stream,
-/// length, loop and tag -- and an upgrade that would change any of them is
-/// refused. That catches, for one, a stream using the `0x40`-`0x4E` reserved
+/// length, loop and tag -- and a rewrite that would change any of them is
+/// refused. That catches, for one, a stream using the `0x41`-`0x4E` reserved
 /// commands, which grew from one operand to two at 1.60.
 ///
 /// # Errors
-/// If `to` is outside `1.50..=`[`UPGRADE_CEILING`], the file's command stream
-/// does not parse, it cannot be serialised, or the upgrade would change how the
-/// file plays.
-pub fn upgrade(file: &VgmFile, to: u32) -> Result<Option<VgmFile>> {
-    if !(FLOOR..=UPGRADE_CEILING).contains(&to) {
-        return Err(Error::file(format!(
-            "upgrades run from {} to {}, not to {}",
-            format_version(FLOOR),
-            format_version(UPGRADE_CEILING),
-            format_version(to)
-        )));
-    }
+/// If `to` is out of range, something in the file needs a later version, its
+/// command stream does not parse, it cannot be serialised, or the rewrite would
+/// change how the file plays.
+pub fn retarget(file: &VgmFile, to: u32) -> Result<VgmFile> {
     let from = file.header.version();
-    if from >= to {
-        return Ok(None);
+    let mut why = retarget_blockers(file, to);
+    if fields_version(&file.header) > to {
+        why.push(format!(
+            "a header field needs {}",
+            format_version(fields_version(&file.header))
+        ));
+    }
+    if !why.is_empty() {
+        return Err(Error::file(format!(
+            "it cannot be written as {}: {}",
+            format_version(to),
+            why.join(", ")
+        )));
     }
     let Some(stream) = file.stream() else {
         return Err(Error::file(
-            "its command stream does not parse, so an upgrade cannot be checked".to_owned(),
+            "its command stream does not parse, so a new version cannot be checked".to_owned(),
         ));
     };
 
@@ -244,7 +352,7 @@ pub fn upgrade(file: &VgmFile, to: u32) -> Result<Option<VgmFile>> {
     let mut bytes = crate::vgm::file::write(file)?;
     let written = crate::vgm::file::read(&file.name, &bytes)?;
     let data_start = written.header.data_start();
-    let grow = UPGRADED_HEADER_SIZE.saturating_sub(data_start);
+    let grow = RETARGETED_HEADER_SIZE.saturating_sub(data_start);
     bytes.splice(data_start..data_start, std::iter::repeat_n(0u8, grow));
     let new_start = data_start + grow;
 
@@ -287,39 +395,52 @@ pub fn upgrade(file: &VgmFile, to: u32) -> Result<Option<VgmFile>> {
         );
     }
 
-    let upgraded = crate::vgm::file::read(&file.name, &bytes)?;
-    let changed = upgrade_changes(file, stream, &upgraded, grow);
+    let retargeted = crate::vgm::file::read(&file.name, &bytes)?;
+    let changed = retarget_changes(file, stream, &retargeted, grow);
     if !changed.is_empty() {
         return Err(Error::file(format!(
-            "upgrading to {} would change its {}",
+            "writing it as {} would change its {}",
             format_version(to),
             changed.join(", ")
         )));
     }
-    Ok(Some(upgraded))
+    Ok(retargeted)
 }
 
-/// `file` given a volume-modifier slot players will read, by [`upgrade`] to
-/// [`UPGRADE_CEILING`]. `Ok(None)` when it already has one
-/// ([`VgmHeader::has_volume_modifier_slot`]) -- including a v1.50 or v1.51 file
-/// whose header runs to `0x80`, which players honour as it is.
+/// [`retarget`] to a *later* version `to`; `Ok(None)` when the file already
+/// declares `to` or later.
 ///
 /// # Errors
-/// If [`upgrade`] refuses, or the file already declares 1.60 or later with a
-/// header that stops short of `0x7C`, which no upgrade reaches.
+/// As [`retarget`].
+pub fn upgrade(file: &VgmFile, to: u32) -> Result<Option<VgmFile>> {
+    if file.header.version() >= to {
+        return Ok(None);
+    }
+    retarget(file, to).map(Some)
+}
+
+/// `file` given a volume-modifier slot players will read. `Ok(None)` when it
+/// already has one ([`VgmHeader::has_volume_modifier_slot`]) -- including a
+/// v1.50 or v1.51 file whose header runs to `0x80`, which players honour as it
+/// is.
+///
+/// A pre-1.50 file is raised to [`UPGRADE_CEILING`]; a later one whose data
+/// starts too early keeps its version and only grows its header, which is all
+/// the reference needs.
+///
+/// # Errors
+/// If [`retarget`] refuses.
 pub fn upgrade_for_volume_modifier(file: &VgmFile) -> Result<Option<VgmFile>> {
     if file.header.has_volume_modifier_slot() {
         return Ok(None);
     }
-    match upgrade(file, UPGRADE_CEILING)? {
-        Some(upgraded) => Ok(Some(upgraded)),
-        None => Err(Error::file(format!(
-            "its v{} header ends at {:#X}, before the volume modifier, and only an \
-             older file can be upgraded to make room",
-            file.header.version_string(),
-            file.header.data_start()
-        ))),
-    }
+    let version = file.header.version();
+    let to = if version < FLOOR {
+        UPGRADE_CEILING
+    } else {
+        version
+    };
+    retarget(file, to).map(Some)
 }
 
 /// The YM2413's clock, which 1.00/1.01 shared with the YM2612 and YM2151.
@@ -327,7 +448,7 @@ const SHARED_FM_CLOCK: usize = 0x10;
 
 /// What differs, in playback terms, between `original` and its `upgraded`
 /// rewrite, whose data sits `grow` bytes later. Empty when nothing does.
-fn upgrade_changes(
+fn retarget_changes(
     original: &VgmFile,
     stream: &VgmStream,
     upgraded: &VgmFile,
@@ -570,23 +691,24 @@ mod tests {
     }
 
     #[test]
-    fn a_header_without_a_modifier_slot_is_upgraded_to_one() {
-        for (version, header_len) in [(0x110, 0x40), (0x150, 0x40), (0x151, 0x7C)] {
+    fn a_header_without_a_modifier_slot_is_given_one() {
+        // A pre-1.50 file is raised to 1.60; a later one keeps its version and
+        // only grows, which is all players need.
+        for (version, header_len, expected) in [
+            (0x110, 0x40, UPGRADE_CEILING),
+            (0x150, 0x40, 0x150),
+            (0x151, 0x7C, 0x151),
+            (0x160, 0x40, 0x160),
+        ] {
             let file = old_vgm(version, header_len, &[(0x0C, 3_579_545)], &SN_STREAM);
             assert!(!file.header.has_volume_modifier_slot(), "{version:#X}");
             let mut upgraded = upgrade_for_volume_modifier(&file)
                 .unwrap()
                 .expect("it had no slot");
-            assert_eq!(upgraded.header.version(), UPGRADE_CEILING);
+            assert_eq!(upgraded.header.version(), expected, "{version:#X}");
+            assert_eq!(upgraded.header.data_start(), 0x80, "{version:#X}");
             assert!(upgraded.header.set_volume_modifier(0x20), "{version:#X}");
         }
-    }
-
-    #[test]
-    fn a_short_1_60_header_cannot_be_given_a_modifier_slot() {
-        let file = old_vgm(0x160, 0x40, &[(0x0C, 3_579_545)], &SN_STREAM);
-        let error = upgrade_for_volume_modifier(&file).unwrap_err();
-        assert!(error.to_string().contains("0x40"), "{error}");
     }
 
     #[test]
@@ -667,14 +789,71 @@ mod tests {
             &[0x41, 0x00, 0x50, 0x9F, 0x62, 0x66],
         );
         let error = upgrade(&file, UPGRADE_CEILING).unwrap_err();
-        assert!(error.to_string().contains("command stream"), "got {error}");
+        assert!(error.to_string().contains("0x41"), "got {error}");
+        // Within one side of 1.60 the width holds, so 1.50 <-> 1.51 is fine.
+        assert!(retarget(&file, 0x150).is_ok());
     }
 
     #[test]
     fn a_current_file_needs_no_upgrade_and_targets_are_bounded() {
         let file = vgm(0x171, &[(ChipKind::Ym3812, 3_579_545)], &[0x66]);
         assert!(upgrade(&file, UPGRADE_CEILING).unwrap().is_none());
-        assert!(upgrade(&file, 0x171).is_err(), "past the ceiling");
-        assert!(upgrade(&file, 0x110).is_err(), "below the floor");
+        assert!(retarget(&file, 0x173).is_err(), "past the ceiling");
+        assert!(retarget(&file, 0x110).is_err(), "below the floor");
+    }
+
+    #[test]
+    fn a_file_comes_down_to_what_its_chips_need_and_no_further() {
+        // An OPL2 file over-claiming 1.71: the YM3812 arrived in 1.51.
+        let file = vgm(
+            0x171,
+            &[(ChipKind::Ym3812, 3_579_545)],
+            &[0x5A, 0x20, 0x01, 0x66],
+        );
+        let lower = retarget(&file, 0x151).expect("nothing needs more");
+        assert_eq!(lower.header.version(), 0x151);
+        assert_eq!(lower.header.chips(), file.header.chips());
+        assert_eq!(lower.body.raw(), file.body.raw());
+
+        assert!(retarget_blockers(&file, 0x151).is_empty());
+        let why = retarget_blockers(&file, 0x150);
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(
+            why[0].contains("YM3812") && why[0].contains("1.51"),
+            "{why:?}"
+        );
+        assert!(retarget(&file, 0x150).is_err());
+    }
+
+    #[test]
+    fn a_header_field_blocks_a_downgrade_until_it_is_cleared() {
+        let mut file = vgm(0x171, &[(ChipKind::Ym3812, 3_579_545)], &[0x66]);
+        file.header.set_loop_counts(1, 0);
+        // The picker ignores it (the dialog clears it), the rewrite does not.
+        assert!(retarget_blockers(&file, 0x151).is_empty());
+        assert!(retarget(&file, 0x151).is_err());
+        file.header.set_loop_counts(0, 0);
+        assert!(retarget(&file, 0x151).is_ok());
+    }
+
+    #[test]
+    fn a_file_goes_up_to_the_newest_version_unchanged() {
+        let file = old_vgm(0x151, 0x80, &[(0x0C, 3_579_545)], &SN_STREAM);
+        let newest = retarget(&file, RETARGET_CEILING).unwrap();
+        assert_eq!(newest.header.version(), 0x172);
+        assert_eq!(newest.header.data_start(), 0x80, "no growth needed");
+        assert_eq!(newest.body.raw(), file.body.raw());
+        assert_eq!(newest.header.loop_offset(), file.header.loop_offset());
+    }
+
+    #[test]
+    fn retargeting_to_the_same_version_grows_a_short_header() {
+        let file = old_vgm(0x151, 0x60, &[(0x0C, 3_579_545)], &SN_STREAM);
+        assert!(!file.header.has_loop_count_slots());
+        let grown = retarget(&file, 0x151).unwrap();
+        assert_eq!(grown.header.version(), 0x151);
+        assert_eq!(grown.header.data_start(), 0x80);
+        assert!(grown.header.has_loop_count_slots());
+        assert_eq!(grown.header.loop_offset(), Some(0x80), "the loop moved");
     }
 }

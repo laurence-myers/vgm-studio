@@ -184,23 +184,24 @@ impl PackTrack {
     /// keeping the file name (and thus the format). `None` if it is not a VGM.
     ///
     /// A header that stops before `0x7C` -- every pre-1.50 file, and a later one
-    /// whose data starts early -- has no slot players read, so it is upgraded to
-    /// v1.60 first ([`vgms_core::vgm::version::upgrade_for_volume_modifier`]);
-    /// an `Err` when that is refused, rather than a byte nobody would hear. A
+    /// whose data starts early -- has no slot players read, so it is given one
+    /// first ([`vgms_core::vgm::version::upgrade_for_volume_modifier`]: a
+    /// pre-1.50 file becomes v1.60, a later one only grows); an `Err` when that
+    /// is refused, rather than a byte nobody would hear. A
     /// v1.50/v1.51 header that reaches `0x7C` is honoured as it is. Unity needs
     /// no slot: it is what such a file already plays at.
     #[must_use]
     pub fn revolumed(&self, modifier: u8) -> Option<Result<Revolumed, String>> {
         let original = self.vgm()?;
-        let mut upgraded_from = None;
+        let mut upgraded = false;
         let mut file = if modifier == 0 {
             VgmFile::clone(original)
         } else {
             match vgms_core::vgm::version::upgrade_for_volume_modifier(original) {
                 Ok(None) => VgmFile::clone(original),
-                Ok(Some(upgraded)) => {
-                    upgraded_from = Some(original.header.version_string());
-                    upgraded
+                Ok(Some(roomier)) => {
+                    upgraded = true;
+                    roomier
                 }
                 Err(error) => {
                     return Some(Err(format!(
@@ -212,10 +213,7 @@ impl PackTrack {
             }
         };
         file.header.set_volume_modifier(modifier);
-        Some(write_vgm(&file).map(|bytes| Revolumed {
-            bytes,
-            upgraded_from,
-        }))
+        Some(write_vgm(&file).map(|bytes| Revolumed { bytes, upgraded }))
     }
 }
 
@@ -223,9 +221,8 @@ impl PackTrack {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revolumed {
     pub bytes: Vec<u8>,
-    /// The version (e.g. `"1.10"`) it was upgraded from to v1.60 to make room
-    /// for the modifier, if it had to be.
-    pub upgraded_from: Option<String>,
+    /// Whether its header had to be upgraded to make room for the modifier.
+    pub upgraded: bool,
 }
 
 /// What Apply Suggested Modifiers would do ([`PackState::suggested_modifier_plan`]).
@@ -565,8 +562,8 @@ impl PackState {
     /// No transaction when nothing would change -- no peaks scanned yet, or
     /// every track's modifier already matches its suggestion. Tracks with no
     /// peak, no path, or that are not VGMs are skipped, so the batch touches only
-    /// what it must. A track whose header has no room for the modifier is
-    /// upgraded to v1.60 in the same batch (the label counts them), and one that
+    /// what it must. A track whose header has no room for the modifier has it
+    /// upgraded in the same batch (the label counts them), and one that
     /// cannot be is listed in [`ModifierPlan::refused`] instead.
     #[must_use]
     pub fn suggested_modifier_plan(&self) -> ModifierPlan {
@@ -594,7 +591,7 @@ impl PackState {
             }
             match track.revolumed(new_modifier) {
                 Some(Ok(revolumed)) => {
-                    upgraded += usize::from(revolumed.upgraded_from.is_some());
+                    upgraded += usize::from(revolumed.upgraded);
                     forward.push(PackMutation::Write {
                         path: path.clone(),
                         bytes: revolumed.bytes,
@@ -617,7 +614,10 @@ impl PackState {
             if count == 1 { "" } else { "s" }
         );
         if upgraded > 0 {
-            label.push_str(&format!(" ({upgraded} upgraded to v1.60)"));
+            label.push_str(&format!(
+                " ({upgraded} header{} upgraded)",
+                if upgraded == 1 { "" } else { "s" }
+            ));
         }
         plan.transaction = Some(PackTransaction {
             label,
@@ -1844,6 +1844,11 @@ mod tests {
 
     /// An SN76489 song declaring `version`, its data starting at `header_len`.
     fn sized_song(name: &str, version: u32, header_len: usize) -> PickedFile {
+        sized_song_with(name, version, header_len, &[0x50, 0x9F, 0x62, 0x66])
+    }
+
+    /// [`sized_song`] with `stream` as its commands.
+    fn sized_song_with(name: &str, version: u32, header_len: usize, stream: &[u8]) -> PickedFile {
         fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
@@ -1854,7 +1859,7 @@ mod tests {
             put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
         }
         put_u32(&mut bytes, ChipKind::Sn76489.clock_offset(), 3_579_545);
-        bytes.extend_from_slice(&[0x50, 0x9F, 0x62, 0x66]); // write, one frame, end
+        bytes.extend_from_slice(stream);
         let eof = bytes.len();
         put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
         PickedFile {
@@ -1888,7 +1893,7 @@ mod tests {
         let txn = plan.transaction.expect("both change");
         assert_eq!(
             txn.label,
-            "Set volume modifier on 2 tracks (1 upgraded to v1.60)"
+            "Set volume modifier on 2 tracks (1 header upgraded)"
         );
         let written: Vec<(u32, u8)> = txn
             .forward
@@ -1903,9 +1908,10 @@ mod tests {
 
     #[test]
     fn a_track_that_cannot_make_room_is_reported_not_written() {
-        // Already v1.60, yet its data starts at 0x40: no upgrade can reach 0x7C.
+        // A v1.10 file must become v1.60 to hold the modifier, but its reserved
+        // `0x41 xx` command grows an operand at 1.60, so the upgrade is refused.
         let files = vec![
-            sized_song("01 Short.vgm", 0x160, 0x40),
+            sized_song_with("01 Short.vgm", 0x110, 0x40, &[0x41, 0x00, 0x50, 0x9F, 0x66]),
             tagged_song("02 Fine.vgm", tag("Game", "B", "R")),
         ];
         let mut state = PackState::from_folder(folder("Game", files), None);
