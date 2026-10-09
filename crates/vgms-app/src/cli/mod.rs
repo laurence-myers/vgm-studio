@@ -30,6 +30,9 @@ pub use console::{attach_parent_console, silence_stdout};
     // Without this, clap names the command after the *package* (`vgms-app`),
     // which is not what the user typed.
     name = "vgmstudio",
+    // Without this, usage lines show argv[0]: `vgmstudio.exe`, or whatever the
+    // `vgmstudio.com` launcher passed on.
+    bin_name = "vgmstudio",
     version,
     about = "Edit, play, render, split and optimize DRO and VGM songs.",
     after_help = "Run with no arguments (or with just a file) to open the GUI.",
