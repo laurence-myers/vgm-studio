@@ -99,6 +99,27 @@ fn version_is_reported() {
 }
 
 #[test]
+fn the_console_launcher_forwards_output_and_exit_code() {
+    // `vgmstudio-console` (shipped as `vgmstudio.com`) runs the `vgmstudio`
+    // beside it and waits, so a shell waits too. It must pass the child's
+    // output and exit code through untouched, success and failure alike.
+    let launcher = env!("CARGO_BIN_EXE_vgmstudio-console");
+    let output = Command::new(launcher)
+        .arg("--version")
+        .output()
+        .expect("running vgmstudio-console");
+    assert!(output.status.success());
+    assert!(stdout_of(&output).contains(env!("CARGO_PKG_VERSION")));
+
+    let dir = temp_dir("console-launcher");
+    let output = Command::new(launcher)
+        .args(["render", dir.join("missing.dro").to_str().unwrap()])
+        .output()
+        .expect("running vgmstudio-console");
+    assert_eq!(output.status.code(), Some(1), "the child's failure is lost");
+}
+
+#[test]
 fn an_unknown_subcommand_is_rejected() {
     // An unknown subcommand (a typo, or the old `convert`) must error, not
     // silently do nothing. The file exists, so the *only* reason to fail is that

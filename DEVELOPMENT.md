@@ -84,13 +84,17 @@ Convert to DRO v1.
 Two things to know about the release build, which is linked as a *GUI-subsystem*
 executable so double-clicking it does not flash a console window:
 
-- An interactive shell does not wait for a GUI-subsystem process, so the prompt
-  comes back immediately and the subcommand's output interleaves with it. Piping
-  (`vgmstudio help | more`) and `cmd`-style redirection (`cmd /c "vgmstudio help >
-  out.txt"`) both capture it, but **PowerShell's `>` writes an empty file** —
-  PowerShell has already moved on by the time the process prints. Debug builds
-  are console-subsystem and behave like any other console program, so this only
-  affects a release build run by hand.
+- An interactive shell does not wait for a GUI-subsystem process, so run
+  `vgmstudio.exe` by hand and the prompt comes back immediately, with the
+  subcommand's output landing on top of it (and PowerShell's `>` writes an empty
+  file). The fix is **`vgmstudio.com`**, a console-subsystem launcher that runs
+  the `vgmstudio.exe` beside it and waits, passing through its output,
+  redirection and exit code. Typing `vgmstudio` in `cmd` or PowerShell picks
+  `.com` before `.exe` (`PATHEXT` order), so the shell waits. A GUI launch
+  (no subcommand) is not waited for. Cargo cannot name a binary `.com`, so build
+  the pair with `tools/build-release.ps1`, which copies the
+  `vgmstudio-console.exe` binary to `target/release/vgmstudio.com`, and ship
+  both files. Debug builds are console-subsystem and need neither.
 - A file whose name is exactly `play`, `render`, `split`, `convert` or `help`
   parses as a subcommand. Open it as `vgmstudio .\play`.
 

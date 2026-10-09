@@ -10,9 +10,12 @@
 //! `GetStdHandle` on every write, so there is no cached handle -- and no C
 //! runtime `FILE*` -- to rebind afterwards. Call it before the first print.
 //!
-//! Note the standing wart: an interactive shell does not *wait* for a
-//! GUI-subsystem process, so the prompt returns immediately and the subcommand's
-//! output interleaves with it. Redirection and pipes are unaffected.
+//! An interactive shell does not *wait* for a GUI-subsystem process, so run
+//! directly, the prompt returns immediately and the subcommand's output lands on
+//! top of it. The console-subsystem launcher `vgmstudio.com`
+//! (`bin/vgmstudio-console.rs`) is what a shell runs for `vgmstudio`; it waits.
+//! Started from it, this process attaches to the launcher's console and keeps
+//! the handles it inherited.
 
 // The workspace denies (not forbids) `unsafe_code` precisely so a module like
 // this one can opt out. Attaching a console is four FFI calls with no safe
