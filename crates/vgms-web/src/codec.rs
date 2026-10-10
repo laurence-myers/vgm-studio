@@ -544,17 +544,14 @@ pub fn encode_request(request: &TaskRequest) -> Result<Vec<u8>> {
         TaskRequest::VolumeScan {
             source,
             sample_rate,
-            resampling,
         } => {
             writer.u8(4);
             write_audio_source(&mut writer, source)?;
             writer.u32(*sample_rate);
-            write_resample(&mut writer, *resampling);
         }
         TaskRequest::PackVolumeScan {
             tracks,
             sample_rate,
-            resampling,
         } => {
             writer.u8(5);
             writer.u32(tracks.len() as u32);
@@ -563,7 +560,6 @@ pub fn encode_request(request: &TaskRequest) -> Result<Vec<u8>> {
                 write_audio_source(&mut writer, source)?;
             }
             writer.u32(*sample_rate);
-            write_resample(&mut writer, *resampling);
         }
         TaskRequest::LoopSearch {
             source,
@@ -658,7 +654,6 @@ pub fn decode_request(input: &[u8]) -> Result<TaskRequest> {
         4 => TaskRequest::VolumeScan {
             source: read_audio_source(&mut reader)?,
             sample_rate: reader.u32("sample_rate")?,
-            resampling: read_resample(&mut reader)?,
         },
         5 => {
             let count = reader.u32("tracks.len")? as usize;
@@ -671,7 +666,6 @@ pub fn decode_request(input: &[u8]) -> Result<TaskRequest> {
             TaskRequest::PackVolumeScan {
                 tracks,
                 sample_rate: reader.u32("sample_rate")?,
-                resampling: read_resample(&mut reader)?,
             }
         }
         6 => {
@@ -1144,14 +1138,12 @@ mod tests {
             TaskRequest::VolumeScan {
                 source: AudioSource::Dro(sample_song()),
                 sample_rate: 48_000,
-                resampling: ResampleMode::Sinc,
             },
             // A VGM-source scan, and a pack list with both arms, so the codec's
             // audio-source tag is exercised for VolumeScan too.
             TaskRequest::VolumeScan {
                 source: AudioSource::Vgm(sample_vgm()),
                 sample_rate: 44_100,
-                resampling: ResampleMode::Linear,
             },
             TaskRequest::PackVolumeScan {
                 tracks: vec![
@@ -1159,7 +1151,6 @@ mod tests {
                     ("02 second.vgm".to_owned(), AudioSource::Vgm(sample_vgm())),
                 ],
                 sample_rate: 44_100,
-                resampling: ResampleMode::Linear,
             },
             TaskRequest::LoopSearch {
                 source: LoopSearchSource::Vgm(sample_vgm()),
@@ -1178,7 +1169,6 @@ mod tests {
         let bytes = encode_request(&TaskRequest::VolumeScan {
             source: AudioSource::Dro(sample_song()),
             sample_rate: 12_345,
-            resampling: ResampleMode::Sinc,
         })
         .unwrap();
         let TaskRequest::VolumeScan { sample_rate, .. } = decode_request(&bytes).unwrap() else {
@@ -1316,7 +1306,6 @@ mod tests {
         let bytes = encode_request(&TaskRequest::VolumeScan {
             source: AudioSource::Dro(sample_song()),
             sample_rate: 48_000,
-            resampling: ResampleMode::Sinc,
         })
         .unwrap();
         // Lopping off the tail must surface an Eof, never an index panic.

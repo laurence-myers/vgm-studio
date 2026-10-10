@@ -807,7 +807,6 @@ impl VgmStudioApp {
             TaskRequest::VolumeScan {
                 source,
                 sample_rate: self.config.audio.frequency,
-                resampling: self.resample_mode(),
             },
             None,
         );

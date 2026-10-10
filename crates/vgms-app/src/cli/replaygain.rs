@@ -4,10 +4,11 @@
 //! Modifiers with album levelling on. Every `.vgm`/`.vgz` directly inside the
 //! folder (not its subfolders) is rendered once to measure its peak -- the same
 //! [`vgms_synth::measure_vgm_peak`] the pack scan uses, at the configured sample
-//! rate and resampling -- and the loudest becomes the album peak. Each file's
-//! header Volume Modifier is then set to the one factor that brings that album
-//! peak to full scale ([`vgms_core::suggest_volume_modifier`] in album mode), so
-//! the tracks keep their relative levels, as VGMRips packs expect.
+//! rate and always with linear resampling -- and the loudest becomes the album
+//! peak. Each file's header Volume Modifier is then set to the one factor that
+//! brings that album peak to full scale
+//! ([`vgms_core::suggest_volume_modifier`] in album mode), so the tracks keep
+//! their relative levels, as VGMRips packs expect.
 //!
 //! The measurement ignores the modifier already in a header (a render never
 //! applies it), so running the command twice changes nothing the second time.
@@ -37,7 +38,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 use vgms_core::VgmFile;
 use vgms_synth::Peak;
-use vgms_synth::resample::ResampleMode;
 
 use crate::cli::volume::{OldVersions, Prepared, prepare, read_vgm, save_with_modifier};
 use crate::load_config;
@@ -82,14 +82,12 @@ struct Track {
 /// If the folder cannot be listed, holds no VGM files, nothing in it could be
 /// measured (no core for any track, or all silent), or every file failed.
 pub fn run(args: &Args) -> Result<()> {
-    let config = load_config();
-    let resampling = ResampleMode::from_slug(&config.audio.resampling).unwrap_or_default();
-    run_with(args, config.audio.frequency, resampling)
+    run_with(args, load_config().audio.frequency)
 }
 
-/// [`run`] at an explicit sample rate and resampling, so tests do not depend on
-/// whatever `vgmstudio.ini` sits beside them.
-fn run_with(args: &Args, sample_rate: u32, resampling: ResampleMode) -> Result<()> {
+/// [`run`] at an explicit sample rate, so tests do not depend on whatever
+/// `vgmstudio.ini` sits beside them.
+fn run_with(args: &Args, sample_rate: u32) -> Result<()> {
     let paths = list_vgms(&args.folder)?;
     if paths.is_empty() {
         bail!("no .vgm or .vgz files in {}", args.folder.display());
@@ -131,7 +129,7 @@ fn run_with(args: &Args, sample_rate: u32, resampling: ResampleMode) -> Result<(
         tracks.len(),
         plural(tracks.len())
     );
-    let peaks = measure_all(&tracks, sample_rate, resampling);
+    let peaks = measure_all(&tracks, sample_rate);
     let album_peak = peaks
         .iter()
         .map(|peak| peak.max_level)
@@ -242,7 +240,7 @@ fn list_vgms(folder: &Path) -> Result<Vec<PathBuf>> {
 /// Measures every track's peak, in `tracks` order. Each measurement is a full
 /// render, so they share out across the machine's cores; every render builds
 /// its own engine, so they are independent.
-fn measure_all(tracks: &[Track], sample_rate: u32, resampling: ResampleMode) -> Vec<Peak> {
+fn measure_all(tracks: &[Track], sample_rate: u32) -> Vec<Peak> {
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(tracks.len());
@@ -258,11 +256,8 @@ fn measure_all(tracks: &[Track], sample_rate: u32, resampling: ResampleMode) -> 
                         let Some(track) = tracks.get(index) else {
                             break;
                         };
-                        let peak = vgms_synth::measure_vgm_peak(
-                            Arc::clone(&track.file),
-                            sample_rate,
-                            resampling,
-                        );
+                        let peak =
+                            vgms_synth::measure_vgm_peak(Arc::clone(&track.file), sample_rate);
                         measured.push((index, peak));
                     }
                     measured
@@ -373,12 +368,7 @@ mod tests {
     }
 
     fn peak_of(path: &Path) -> i16 {
-        vgms_synth::measure_vgm_peak(
-            Arc::new(read_vgm(path, "test").unwrap().1),
-            RATE,
-            ResampleMode::default(),
-        )
-        .max_level
+        vgms_synth::measure_vgm_peak(Arc::new(read_vgm(path, "test").unwrap().1), RATE).max_level
     }
 
     #[test]
@@ -389,7 +379,7 @@ mod tests {
         std::fs::write(&old, short_note_vgm(0x08)).unwrap();
         std::fs::write(&current, note_vgm(0x08)).unwrap();
 
-        run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
+        run_with(&args(&folder, false), RATE).unwrap();
 
         // A v1.51 header only grows to carry the modifier; its version holds.
         assert_eq!(version_of(&old), 0x151);
@@ -425,15 +415,12 @@ mod tests {
             old_versions: OldVersions::Skip,
             ..args(&folder, false)
         };
-        run_with(&skip, RATE, ResampleMode::default()).unwrap();
+        run_with(&skip, RATE).unwrap();
 
         assert_eq!(std::fs::read(&old_loud).unwrap(), original, "skipped");
         // The quiet track got the album modifier the (skipped) loud one implies.
-        let loud_peak = vgms_synth::measure_vgm_peak(
-            Arc::new(read_vgm(&old_loud, "test").unwrap().1),
-            RATE,
-            ResampleMode::default(),
-        );
+        let loud_peak =
+            vgms_synth::measure_vgm_peak(Arc::new(read_vgm(&old_loud, "test").unwrap().1), RATE);
         assert_eq!(
             modifier_of(&current_quiet),
             vgms_core::suggest_volume_modifier(loud_peak.max_level, Some(loud_peak.max_level))
@@ -449,13 +436,10 @@ mod tests {
         std::fs::write(&loud, note_vgm(0x08)).unwrap();
         std::fs::write(&quiet, note_vgm(0x20)).unwrap();
 
-        run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
+        run_with(&args(&folder, false), RATE).unwrap();
 
-        let loud_peak = vgms_synth::measure_vgm_peak(
-            Arc::new(read_vgm(&loud, "test").unwrap().1),
-            RATE,
-            ResampleMode::default(),
-        );
+        let loud_peak =
+            vgms_synth::measure_vgm_peak(Arc::new(read_vgm(&loud, "test").unwrap().1), RATE);
         let expected =
             vgms_core::suggest_volume_modifier(loud_peak.max_level, Some(loud_peak.max_level));
         assert_ne!(expected, 0x00, "one OPL2 voice is well under full scale");
@@ -472,11 +456,11 @@ mod tests {
         let track = folder.join("track.vgz");
         std::fs::write(&track, note_vgm(0x08)).unwrap();
 
-        run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
+        run_with(&args(&folder, false), RATE).unwrap();
         let first = std::fs::read(&track).unwrap();
         // The VGZ was re-gzipped on the way out.
         assert_eq!(&first[..2], &[0x1F, 0x8B]);
-        run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
+        run_with(&args(&folder, false), RATE).unwrap();
         assert_eq!(std::fs::read(&track).unwrap(), first);
         std::fs::remove_dir_all(&folder).ok();
     }
@@ -488,7 +472,7 @@ mod tests {
         let original = note_vgm(0x08);
         std::fs::write(&track, &original).unwrap();
 
-        run_with(&args(&folder, true), RATE, ResampleMode::default()).unwrap();
+        run_with(&args(&folder, true), RATE).unwrap();
 
         assert_eq!(std::fs::read(&track).unwrap(), original);
         std::fs::remove_dir_all(&folder).ok();
@@ -508,7 +492,7 @@ mod tests {
         std::fs::write(&below, note_vgm(0x30)).unwrap();
         std::fs::write(&readme, b"not a song").unwrap();
 
-        run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap();
+        run_with(&args(&folder, false), RATE).unwrap();
 
         assert_ne!(
             modifier_of(&inside),
@@ -524,7 +508,7 @@ mod tests {
     fn a_folder_without_vgms_is_refused() {
         let folder = temp_folder("empty");
         std::fs::write(folder.join("notes.txt"), b"x").unwrap();
-        let error = run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap_err();
+        let error = run_with(&args(&folder, false), RATE).unwrap_err();
         assert!(error.to_string().contains("no .vgm"), "got {error}");
         std::fs::remove_dir_all(&folder).ok();
     }
@@ -541,7 +525,7 @@ mod tests {
             .expect("the key-on write");
         hush[key_on + 2] = 0x11;
         std::fs::write(folder.join("hush.vgm"), hush).unwrap();
-        let error = run_with(&args(&folder, false), RATE, ResampleMode::default()).unwrap_err();
+        let error = run_with(&args(&folder, false), RATE).unwrap_err();
         assert!(error.to_string().contains("silent"), "got {error}");
         std::fs::remove_dir_all(&folder).ok();
     }
