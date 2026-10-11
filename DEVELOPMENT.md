@@ -71,11 +71,13 @@ cargo run -p vgms-app -- split --song song.vgm   # one VGM per channel instead
 cargo run -p vgms-app -- optimize song.vgm       # drop redundant writes, merge delays
 cargo run -p vgms-app -- volume --boost 2 a.vgm  # set the header volume boost (batch)
 cargo run -p vgms-app -- replaygain packdir/     # level a folder of VGMs as one album
+cargo run -p vgms-app -- instruments song.vgm    # list the OPL instruments a song plays
+cargo run -p vgms-app -- instruments song.vgm --export out/   # ...and save them as a .wopl bank
 cargo run -p vgms-app -- retrowave-probe         # find and test a RetroWave board
 ```
 
-The seven subcommands are `play`, `render`, `split`, `optimize`, `volume`,
-`replaygain` and `retrowave-probe`. `convert` is **not** one -- DRO v2 -> v1 is
+The eight subcommands are `play`, `render`, `split`, `optimize`, `volume`,
+`replaygain`, `instruments` and `retrowave-probe`. `convert` is **not** one -- DRO v2 -> v1 is
 a GUI action (Edit > Convert to DRO v1).
 
 DRO v2 -> v1 conversion (the old `dro2to1`) is GUI-only now, under Edit >
