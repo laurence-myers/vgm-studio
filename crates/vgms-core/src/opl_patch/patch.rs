@@ -9,7 +9,7 @@
 //! compared and edited; a driver that rewrites register `0x40` whole has still
 //! only changed the level if the key-scale bits came out the same.
 
-use super::slots::{CHANNEL_SLOTS, DrumKind};
+use super::slots::{CHANNEL_SLOTS, DrumKind, OPERATOR_REGISTERS};
 
 /// One named bit-field of an operator's five register bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -126,10 +126,36 @@ impl OpField {
         }
     }
 
+    /// What the register documentation calls the field -- the same wording the
+    /// instruction table's Description column uses for a write that changes it.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        let register = u16::from(OPERATOR_REGISTERS[self.group()]);
+        crate::regdata::register_kind(register)
+            .and_then(|kind| {
+                kind.bitmasks()
+                    .iter()
+                    .find(|bitmask| bitmask.mask == self.mask())
+            })
+            .map_or(self.name(), |bitmask| bitmask.description)
+    }
+
     const fn index(self) -> u8 {
         self as u8
     }
 }
+
+/// What each waveform select value plays. A YM3812 has the first four.
+pub const WAVEFORM_NAMES: [&str; 8] = [
+    "Sine",
+    "Half sine",
+    "Absolute sine",
+    "Quarter sine (pulse)",
+    "Sine, alternate periods",
+    "Absolute sine, alternate periods",
+    "Square",
+    "Derived square",
+];
 
 /// One operator's five register bytes, in register order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -609,6 +635,23 @@ mod tests {
             let expected = if group == 4 { 0x07 } else { 0xFF };
             assert_eq!(covered, expected, "group {group}");
         }
+    }
+
+    /// Every field's mask is one the register documentation names, so the
+    /// description is the documentation's and not the fallback.
+    #[test]
+    fn every_field_is_described_by_the_register_documentation() {
+        for field in OpField::ALL {
+            let register = u16::from(OPERATOR_REGISTERS[field.group()]);
+            let kind = crate::regdata::register_kind(register).unwrap();
+            assert!(
+                kind.bitmasks().iter().any(|b| b.mask == field.mask()),
+                "{field:?} has no documented bitmask"
+            );
+            assert!(!field.description().is_empty());
+        }
+        assert_eq!(OpField::Sustain.description(), "Sustain");
+        assert_eq!(OpField::Ksr.description(), "KSR (envelope scaling)");
     }
 
     #[test]

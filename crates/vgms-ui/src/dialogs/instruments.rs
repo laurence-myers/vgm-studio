@@ -1,0 +1,610 @@
+//! The Instruments dialog: the patches an OPL song plays, found by reading its
+//! register writes. Modal.
+//!
+//! The table lists each instrument [`vgms_core::opl_patch`] extracted -- what
+//! kind of voice it is, where it first sounds, which channels it visited and how
+//! loudly it was played. Selecting one shows its operators as a grid of the
+//! chip's own bit-fields, which can be changed and auditioned: the audition is a
+//! one-note VGM played through the ordinary audio path, so it sounds as the
+//! song would.
+//!
+//! Everything edited here is a working copy held by the dialog. The song is not
+//! touched until an edit is applied to it.
+
+use std::sync::Arc;
+
+use egui_extras::{Column, TableBuilder};
+use vgms_core::OplType;
+use vgms_core::opl_patch::{
+    OpField, OplPatch, PatchEntry, PatchField, PatchKind, PatchSet, WAVEFORM_NAMES,
+};
+
+use crate::action::{Action, EditAction, PlaybackAction};
+use crate::theme::{Palette, bevel};
+
+/// How tall the instrument table may grow before it scrolls.
+const TABLE_HEIGHT: f32 = 170.0;
+/// The name field's width: a bank format's 32 characters and a little air.
+const NAME_WIDTH: f32 = 280.0;
+
+#[derive(Debug)]
+pub struct InstrumentsDialog {
+    /// What was extracted, as the song stood when the dialog opened.
+    set: Arc<PatchSet>,
+    /// Each instrument's name, editable; starts as `Ins 001`.
+    names: Vec<String>,
+    /// Each instrument's working copy; starts as the extracted patch.
+    patches: Vec<OplPatch>,
+    selected: usize,
+}
+
+impl InstrumentsDialog {
+    #[must_use]
+    pub fn new(set: Arc<PatchSet>) -> Self {
+        Self {
+            names: set.patches.iter().map(|entry| entry.name.clone()).collect(),
+            patches: set.patches.iter().map(|entry| entry.patch).collect(),
+            selected: 0,
+            set,
+        }
+    }
+
+    /// How many instruments the dialog lists.
+    #[must_use]
+    pub fn patch_count(&self) -> usize {
+        self.patches.len()
+    }
+
+    /// The working copy of instrument `index`.
+    #[must_use]
+    pub fn patch(&self, index: usize) -> Option<&OplPatch> {
+        self.patches.get(index)
+    }
+
+    /// Whether instrument `index` has been changed from what was extracted.
+    fn is_edited(&self, index: usize) -> bool {
+        self.set
+            .patches
+            .get(index)
+            .is_some_and(|entry| entry.patch != self.patches[index])
+    }
+
+    /// Selects an instrument, as a click on its row does.
+    #[cfg(test)]
+    pub(crate) fn select(&mut self, index: usize) {
+        self.selected = index.min(self.patches.len().saturating_sub(1));
+    }
+
+    /// Sets one field of the selected instrument, as its grid widget does.
+    #[cfg(test)]
+    pub(crate) fn set_field(&mut self, field: PatchField, value: u8) {
+        if let Some(patch) = self.patches.get_mut(self.selected) {
+            patch.set(field, value);
+        }
+    }
+
+    /// Plays the selected instrument's working copy once, at the pitch its
+    /// reference note was played at.
+    fn on_audition(&self, actions: &mut Vec<Action>) {
+        let (Some(patch), Some(entry)) = (
+            self.patches.get(self.selected),
+            self.set.patches.get(self.selected),
+        ) else {
+            return;
+        };
+        let pitch = self
+            .set
+            .notes
+            .get(entry.reference)
+            .map(|note| note.pitch)
+            .unwrap_or_default();
+        actions.push(Action::Playback(PlaybackAction::AuditionPatch {
+            patch: Box::new(*patch),
+            pitch,
+            depth: entry.depth,
+        }));
+    }
+
+    /// Draws the modal. Returns `false` once closed.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        palette: &Palette,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        // The buttons sit in the pinned footer, not under the grid: the body
+        // scrolls on a short window, and an Audition that has to be scrolled to
+        // is one nobody finds. The body borrows `self` mutably, so the footer
+        // works from values read here and reports its clicks through cells.
+        let has_selection = !self.set.is_empty();
+        let edited = has_selection && self.is_edited(self.selected);
+        let close = std::cell::Cell::new(false);
+        let audition = std::cell::Cell::new(false);
+        let reset = std::cell::Cell::new(false);
+        let open = super::dialog_modal_sized(
+            ctx,
+            "instruments-modal",
+            "Instruments",
+            palette,
+            super::WIDE_MODAL_WIDTH,
+            |ui| {
+                if self.set.is_empty() {
+                    ui.label(crate::strings::INSTRUMENTS_NONE);
+                    return;
+                }
+                self.summary(ui, palette, actions);
+                ui.add_space(6.0);
+                self.table(ui, palette);
+                ui.add_space(8.0);
+                crate::theme::separator_clipped(ui, palette);
+                ui.add_space(4.0);
+                self.detail(ui, palette);
+            },
+            |ui| {
+                super::dialog_footer(ui, |ui| {
+                    if bevel::button(ui, palette, "Close").clicked() {
+                        close.set(true);
+                    }
+                    ui.add_enabled_ui(edited, |ui| {
+                        if bevel::button(ui, palette, "Reset")
+                            .on_hover_text(crate::strings::INSTRUMENTS_RESET_HOVER)
+                            .clicked()
+                        {
+                            reset.set(true);
+                        }
+                    });
+                    ui.add_enabled_ui(has_selection, |ui| {
+                        let button = bevel::button(ui, palette, "Audition");
+                        if button.clicked() {
+                            audition.set(true);
+                        }
+                        button.on_hover_text(crate::strings::INSTRUMENTS_AUDITION_HOVER);
+                    });
+                });
+            },
+        );
+        if reset.get()
+            && let Some(entry) = self.set.patches.get(self.selected)
+        {
+            self.patches[self.selected] = entry.patch;
+        }
+        if audition.get() {
+            self.on_audition(actions);
+        }
+        open && !close.get()
+    }
+
+    /// The lines above the table: how much was found, and what the extractor
+    /// wants said about the stream.
+    fn summary(&self, ui: &mut egui::Ui, palette: &Palette, actions: &mut Vec<Action>) {
+        ui.label(crate::strings::instruments_summary(
+            self.set.patches.len(),
+            self.set.notes.len(),
+        ))
+        .on_hover_text(crate::strings::INSTRUMENTS_INTRO);
+        for warning in &self.set.warnings {
+            ui.colored_label(palette.muted, warning.to_string());
+        }
+        // Offered only where it would change something: the song has patches
+        // that differ in nothing but a modulator's level, or already has them
+        // folded.
+        let merged = self.set.options.merge_modulator_level;
+        if merged || !self.set.families.is_empty() {
+            let mut merge = merged;
+            super::caption_checkbox(
+                ui,
+                crate::strings::INSTRUMENTS_MERGE_CAPTION,
+                crate::strings::INSTRUMENTS_MERGE_HOVER,
+                &mut merge,
+                super::CaptionSide::Row,
+            );
+            if merge != merged {
+                // A different question of the extractor: the dialog reopens on
+                // its answer.
+                actions.push(Action::Edit(EditAction::OpenInstruments {
+                    merge_modulator_level: merge,
+                }));
+            }
+            if !merged {
+                let grouped: usize = self.set.families.iter().map(Vec::len).sum();
+                ui.colored_label(
+                    palette.muted,
+                    crate::strings::instruments_families(self.set.families.len(), grouped),
+                );
+            }
+        }
+    }
+
+    /// The scrollable instrument list: one row per patch, clickable to select.
+    fn table(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 6.0;
+        let frame = egui::Frame::new()
+            .fill(palette.data_bg)
+            .inner_margin(egui::Margin::same(4));
+
+        // Disjoint borrows, so the row closures can read the set and the names
+        // while taking `selected` mutably.
+        let set = &self.set;
+        let names = &self.names;
+        let patches = &self.patches;
+        let selected = &mut self.selected;
+        frame.show(ui, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            let output = egui::ScrollArea::vertical()
+                .max_height(TABLE_HEIGHT)
+                .show(ui, |ui| {
+                    TableBuilder::new(ui)
+                        .striped(true)
+                        .sense(egui::Sense::click())
+                        .vscroll(false)
+                        .column(Column::auto().at_least(28.0)) // #
+                        .column(Column::auto().at_least(150.0)) // Name
+                        .column(Column::auto().at_least(80.0)) // Kind
+                        .column(Column::auto().at_least(64.0)) // First
+                        .column(Column::auto().at_least(90.0)) // Channels
+                        .column(Column::auto().at_least(56.0)) // Notes
+                        .column(Column::auto().at_least(56.0)) // Level
+                        .column(Column::remainder().at_least(24.0)) // flags
+                        .header(row_height + 2.0, |mut header| {
+                            for title in [
+                                "#", "Name", "Kind", "First", "Channels", "Notes", "Level", "",
+                            ] {
+                                header.col(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(title)
+                                            .monospace()
+                                            .color(palette.data_text),
+                                    );
+                                });
+                            }
+                        })
+                        .body(|mut body| {
+                            for (index, entry) in set.patches.iter().enumerate() {
+                                body.row(row_height, |mut row| {
+                                    row.set_selected(*selected == index);
+                                    cell(&mut row, palette.muted, &format!("{}", index + 1));
+                                    // An asterisk marks a working copy that no
+                                    // longer matches the song.
+                                    let edited = entry.patch != patches[index];
+                                    let name = if edited {
+                                        format!("{} *", names[index])
+                                    } else {
+                                        names[index].clone()
+                                    };
+                                    cell(&mut row, palette.data_text, &name);
+                                    cell(&mut row, palette.data_text, entry.patch.kind.name());
+                                    cell(
+                                        &mut row,
+                                        palette.data_text,
+                                        &super::fmt_time(set.first_seen_ms(index), 1000),
+                                    );
+                                    cell(
+                                        &mut row,
+                                        palette.data_text,
+                                        &channel_list(entry.channels_seen),
+                                    );
+                                    cell(
+                                        &mut row,
+                                        palette.data_text,
+                                        &entry.note_count.to_string(),
+                                    );
+                                    row.col(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(level_range(entry.level_range))
+                                                .monospace()
+                                                .color(palette.data_text),
+                                        )
+                                        .on_hover_text(crate::strings::INSTRUMENTS_LEVEL_HOVER);
+                                    });
+                                    row.col(|ui| {
+                                        let notes = entry_notes(entry);
+                                        if !notes.is_empty() {
+                                            ui.label(
+                                                egui::RichText::new("!")
+                                                    .monospace()
+                                                    .color(palette.accent),
+                                            )
+                                            .on_hover_text(notes.join("\n"));
+                                        }
+                                    });
+                                    if row.response().clicked() {
+                                        *selected = index;
+                                    }
+                                });
+                            }
+                        });
+                });
+            crate::theme::frame_scroll_output(ui, palette, output.inner_rect, output.content_size);
+        });
+    }
+
+    /// The selected instrument: its name, what is known about it, and its
+    /// operator grid.
+    fn detail(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let selected = self.selected.min(self.patches.len().saturating_sub(1));
+        self.selected = selected;
+        let set = Arc::clone(&self.set);
+        let entry = &set.patches[selected];
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Name")
+                    .color(palette.data_label)
+                    .strong(),
+            );
+            super::text_field(ui, palette, &mut self.names[selected], NAME_WIDTH);
+            ui.colored_label(palette.muted, entry.patch.kind.name());
+        });
+        for note in entry_notes(entry) {
+            ui.colored_label(palette.muted, note);
+        }
+        ui.add_space(4.0);
+
+        // A YM3812 has four waveforms; only a YMF262 has all eight.
+        let waveform_max = if set.opl_type == OplType::Opl3 { 7 } else { 3 };
+        let patch = &mut self.patches[selected];
+        let operators = patch.kind.operator_count();
+        let carriers = patch.carriers();
+        egui::Grid::new("instrument-operator-grid")
+            .num_columns(1 + operators)
+            .spacing([22.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("");
+                for (op, &carrier) in carriers.iter().take(operators).enumerate() {
+                    let role = if carrier { "car" } else { "mod" };
+                    ui.label(
+                        egui::RichText::new(format!("Op {} ({role})", op + 1))
+                            .color(palette.data_label)
+                            .strong(),
+                    );
+                }
+                ui.end_row();
+                for field in OpField::ALL {
+                    ui.label(field.name()).on_hover_text(field.description());
+                    for op in 0..operators as u8 {
+                        let field = PatchField::Op { op, field };
+                        field_widget(ui, patch, field, entry, waveform_max);
+                    }
+                    ui.end_row();
+                }
+            });
+
+        let voice_fields: Vec<PatchField> = patch
+            .fields()
+            .into_iter()
+            .filter(|field| !matches!(field, PatchField::Op { .. }))
+            .collect();
+        if !voice_fields.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for field in voice_fields {
+                    ui.label(field_label(field, patch.kind))
+                        .on_hover_text(voice_field_hover(field));
+                    field_widget(ui, patch, field, entry, waveform_max);
+                    ui.add_space(12.0);
+                }
+            });
+        }
+    }
+}
+
+/// One monospace table cell.
+fn cell(row: &mut egui_extras::TableRow<'_, '_>, color: egui::Color32, text: &str) {
+    row.col(|ui| {
+        ui.label(egui::RichText::new(text).monospace().color(color));
+    });
+}
+
+/// The widget for one field of `patch`: a checkbox for a flag, a drag value for
+/// anything with a range.
+fn field_widget(
+    ui: &mut egui::Ui,
+    patch: &mut OplPatch,
+    field: PatchField,
+    entry: &PatchEntry,
+    waveform_max: u8,
+) {
+    let is_waveform = matches!(
+        field,
+        PatchField::Op {
+            field: OpField::Waveform,
+            ..
+        }
+    );
+    let max = if is_waveform {
+        waveform_max
+    } else {
+        field.max()
+    };
+    let mut value = patch.get(field);
+    let response = if max == 1 {
+        let mut on = value == 1;
+        let response = ui.checkbox(&mut on, "");
+        value = u8::from(on);
+        response
+    } else {
+        ui.add(egui::DragValue::new(&mut value).range(0..=max).speed(0.1))
+    };
+    if response.changed() {
+        patch.set(field, value.min(max));
+    }
+    let mut hover = Vec::new();
+    if is_waveform {
+        hover.push(WAVEFORM_NAMES[usize::from(patch.get(field) & 0x07)].to_owned());
+    }
+    if entry.mutated_fields.contains(field) {
+        hover.push(crate::strings::INSTRUMENTS_FIELD_MUTATED.to_owned());
+    }
+    if !hover.is_empty() {
+        response.on_hover_text(hover.join("\n"));
+    }
+}
+
+/// How a field is named outside the grid, where its operator is not a column.
+fn field_label(field: PatchField, kind: PatchKind) -> String {
+    match field {
+        PatchField::Op { op, field } => format!("{} (operator {})", field.name(), op + 1),
+        PatchField::Feedback => "Feedback".to_owned(),
+        // A four-operator voice has two connection bits; together they pick one
+        // of its four algorithms.
+        PatchField::Connection(which) if kind == PatchKind::FourOp => {
+            format!("Connection {}", which + 1)
+        }
+        PatchField::Connection(_) => "Connection".to_owned(),
+    }
+}
+
+fn voice_field_hover(field: PatchField) -> &'static str {
+    match field {
+        PatchField::Feedback => crate::strings::INSTRUMENTS_FEEDBACK_HOVER,
+        _ => crate::strings::INSTRUMENTS_CONNECTION_HOVER,
+    }
+}
+
+/// What is worth saying about an instrument beyond its numbers, a line each.
+fn entry_notes(entry: &PatchEntry) -> Vec<String> {
+    let mut notes = Vec::new();
+    if !entry.mutated_fields.is_empty() {
+        let fields: Vec<String> = entry
+            .mutated_fields
+            .iter()
+            .map(|field| field_label(field, entry.patch.kind))
+            .collect();
+        notes.push(crate::strings::instruments_mutated(
+            entry.mutated_notes,
+            &fields.join(", "),
+        ));
+    }
+    if entry.masked_waveform {
+        notes.push(crate::strings::INSTRUMENTS_MASKED_WAVEFORM.to_owned());
+    }
+    if entry.assumed_defaults {
+        notes.push(crate::strings::INSTRUMENTS_ASSUMED_DEFAULTS.to_owned());
+    }
+    notes
+}
+
+/// A level range as the table shows it: one number, or `loudest-quietest`.
+fn level_range((loudest, quietest): (u8, u8)) -> String {
+    if loudest == quietest {
+        loudest.to_string()
+    } else {
+        format!("{loudest}-{quietest}")
+    }
+}
+
+/// The channels a `channels_seen` mask names, numbered from 1 and with runs
+/// collapsed: `1-3, 7`.
+fn channel_list(mask: u32) -> String {
+    let mut parts = Vec::new();
+    let mut flat = 0usize;
+    while flat < vgms_core::opl_patch::slots::CHANNEL_COUNT {
+        if mask & (1 << flat) == 0 {
+            flat += 1;
+            continue;
+        }
+        let start = flat;
+        while flat + 1 < vgms_core::opl_patch::slots::CHANNEL_COUNT && mask & (1 << (flat + 1)) != 0
+        {
+            flat += 1;
+        }
+        parts.push(if start == flat {
+            format!("{}", start + 1)
+        } else {
+            format!("{}-{}", start + 1, flat + 1)
+        });
+        flat += 1;
+    }
+    parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vgms_core::opl_patch::{DrumKind, ExtractOptions, extract_vgm};
+
+    fn fixture_set() -> Arc<PatchSet> {
+        let file = crate::test_song::instruments_vgm();
+        Arc::new(extract_vgm(&file, ExtractOptions::default()).unwrap())
+    }
+
+    #[test]
+    fn the_fixture_holds_one_of_each_kind_of_voice() {
+        let set = fixture_set();
+        let kinds: Vec<PatchKind> = set.patches.iter().map(|entry| entry.patch.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                PatchKind::TwoOp,
+                PatchKind::FourOp,
+                PatchKind::Drum(DrumKind::Snare)
+            ]
+        );
+        // The lead was played twice, at two levels, on two channels.
+        let lead = &set.patches[0];
+        assert_eq!(lead.note_count, 2);
+        assert_eq!(lead.level_range, (0x00, 0x12));
+        assert_eq!(lead.channels_seen, 0b110);
+        assert_eq!(lead.mutated_notes, 1);
+        assert_eq!(set.patches[2].note_count, 2);
+        assert!(set.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_dialog_starts_on_the_extracted_patches() {
+        let set = fixture_set();
+        let dialog = InstrumentsDialog::new(Arc::clone(&set));
+        assert_eq!(dialog.patch_count(), 3);
+        for (index, entry) in set.patches.iter().enumerate() {
+            assert_eq!(dialog.patch(index), Some(&entry.patch));
+            assert!(!dialog.is_edited(index));
+        }
+        assert_eq!(dialog.names, ["Ins 001", "Ins 002", "Ins 003"]);
+    }
+
+    #[test]
+    fn auditioning_plays_the_working_copy_at_the_reference_pitch() {
+        let set = fixture_set();
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set));
+        let waveform = PatchField::Op {
+            op: 1,
+            field: OpField::Waveform,
+        };
+        dialog.set_field(waveform, 3);
+        assert!(dialog.is_edited(0));
+
+        let mut actions = Vec::new();
+        dialog.on_audition(&mut actions);
+        let [Action::Playback(PlaybackAction::AuditionPatch { patch, pitch, .. })] = &actions[..]
+        else {
+            panic!("expected an audition, got {actions:?}")
+        };
+        assert_eq!(patch.get(waveform), 3, "the edit is what is heard");
+        assert_eq!(pitch.fnum, 0x198);
+        assert_eq!(pitch.block, 4);
+    }
+
+    #[test]
+    fn channel_lists_collapse_runs() {
+        assert_eq!(channel_list(0), "");
+        assert_eq!(channel_list(0b1), "1");
+        assert_eq!(channel_list(0b100_0111), "1-3, 7");
+        assert_eq!(channel_list(1 << 17), "18");
+        assert_eq!(channel_list(0b11 << 16), "17-18");
+    }
+
+    #[test]
+    fn a_level_range_is_one_number_when_it_never_moved() {
+        assert_eq!(level_range((4, 4)), "4");
+        assert_eq!(level_range((0, 18)), "0-18");
+    }
+
+    #[test]
+    fn an_instruments_notes_name_what_the_song_does_to_it() {
+        let set = fixture_set();
+        let notes = entry_notes(&set.patches[0]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Vibrato (operator 2)"), "{notes:?}");
+        assert!(entry_notes(&set.patches[1]).is_empty());
+    }
+}

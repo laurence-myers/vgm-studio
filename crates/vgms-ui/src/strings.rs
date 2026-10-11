@@ -795,6 +795,66 @@ pub(crate) fn find_loop_quality_help(shape: &str, match_len: usize) -> String {
 }
 
 // ============================================================================
+// dialogs/instruments.rs
+// ============================================================================
+
+pub(crate) const INSTRUMENTS_NONE: &str =
+    "No notes are keyed in this song, so there are no instruments to find.";
+pub(crate) const INSTRUMENTS_INTRO: &str = "An instrument is the operator state of a voice at the moment it is keyed. \
+     How loudly a note was played is its velocity, not part of the instrument.";
+pub(crate) const INSTRUMENTS_LEVEL_HOVER: &str = "The carrier level the notes were played at, loudest to quietest. \
+     0 is full volume; each step is 0.75 dB quieter.";
+pub(crate) const INSTRUMENTS_MERGE_CAPTION: &str = "Treat modulator level as volume";
+pub(crate) const INSTRUMENTS_MERGE_HOVER: &str = "Some drivers scale the modulator with velocity as well as the carrier, \
+     which makes every velocity look like another instrument. Tick this to fold them. \
+     The list is read again, so unapplied edits are dropped.";
+pub(crate) const INSTRUMENTS_FIELD_MUTATED: &str =
+    "The song changes this field while a note is sounding.";
+pub(crate) const INSTRUMENTS_MASKED_WAVEFORM: &str =
+    "The chip's mode masked a waveform the song asked for; what is shown is what was heard.";
+pub(crate) const INSTRUMENTS_ASSUMED_DEFAULTS: &str =
+    "The song never wrote some of this instrument's registers; they count as zero.";
+pub(crate) const INSTRUMENTS_FEEDBACK_HOVER: &str =
+    "How much of operator 1's output feeds back into itself.";
+pub(crate) const INSTRUMENTS_CONNECTION_HOVER: &str =
+    "How the operators are wired: off, each modulates the next; on, they sound side by side.";
+pub(crate) const INSTRUMENTS_AUDITION_HOVER: &str =
+    "Play this instrument once, as edited, at the pitch the song first played it loudest.";
+pub(crate) const INSTRUMENTS_RESET_HOVER: &str = "Put this instrument back as the song has it.";
+pub(crate) const APP_STATUS_INSTRUMENTS_OPL_ONLY: &str =
+    "Instruments are read from OPL2 and OPL3 songs only.";
+
+pub(crate) fn instruments_summary(patches: usize, notes: usize) -> String {
+    let instruments = if patches == 1 {
+        "1 instrument".to_owned()
+    } else {
+        format!("{patches} instruments")
+    };
+    let notes = if notes == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{notes} notes")
+    };
+    format!("{instruments} in {notes}.")
+}
+pub(crate) fn instruments_families(families: usize, patches: usize) -> String {
+    let groups = if families == 1 {
+        "1 group".to_owned()
+    } else {
+        format!("{families} groups")
+    };
+    format!("{patches} of these fall into {groups} that differ only in modulator level.")
+}
+pub(crate) fn instruments_mutated(notes: usize, fields: &str) -> String {
+    let notes = if notes == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{notes} notes")
+    };
+    format!("The song changes this instrument mid-note on {notes}: {fields}.")
+}
+
+// ============================================================================
 // dialogs/vgm_metadata.rs
 // ============================================================================
 

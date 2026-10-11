@@ -22,9 +22,9 @@ use crate::action::{
 use crate::alert::{self, Alert};
 use crate::dialogs::{
     AboutDialog, BulkTagDialog, Dialogs, DroInfoDialog, FindLoopDialog, FindRegDialog,
-    Gd3TagDialog, GotoDialog, HelpDialog, LicensesDialog, RenderWavDialog, ScreenshotRenameDialog,
-    SettingsDialog, SplitDialog, SplitSongsDialog, TrackEditDialog, UnwalkableVgmDialog,
-    VgmMetadataDialog,
+    Gd3TagDialog, GotoDialog, HelpDialog, InstrumentsDialog, LicensesDialog, RenderWavDialog,
+    ScreenshotRenameDialog, SettingsDialog, SplitDialog, SplitSongsDialog, TrackEditDialog,
+    UnwalkableVgmDialog, VgmMetadataDialog,
 };
 use crate::editor::{Editor, LoadFailure, LoadReport, OptimizeVgmOutcome};
 use crate::markers::RangeMarkers;
@@ -407,6 +407,11 @@ pub struct VgmStudioApp {
     /// Whether the previous frame was playing, so the frame after playback
     /// ends can display the exact final position.
     was_playing: bool,
+    /// Whether what the audio output holds is an Instruments-dialog audition
+    /// rather than the song. While it is, the cursor and the position readout
+    /// stand still -- the audition's clock is not the song's -- and
+    /// `audio_revision` is `None`, so the next Play reloads the song.
+    auditioning: bool,
     /// The sink OS media keys (native SMTC / web media session) post transport
     /// commands into, drained each frame. A default empty sink when no platform
     /// wires it up.
@@ -461,6 +466,7 @@ mod actions;
 mod audio;
 mod frame;
 mod guards;
+mod instruments;
 mod pack;
 mod playback;
 mod settings;

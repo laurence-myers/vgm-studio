@@ -44,6 +44,9 @@ impl VgmStudioApp {
                     self.dialogs.goto = Some(GotoDialog::new());
                 }
             }
+            EditAction::OpenInstruments {
+                merge_modulator_level,
+            } => self.on_open_instruments(merge_modulator_level),
             EditAction::OpenVgmMetadata => self.on_open_vgm_metadata(),
             EditAction::OptimizeVgm => self.on_optimize_vgm(),
             EditAction::Redo => self.on_redo(),
@@ -617,6 +620,11 @@ impl VgmStudioApp {
     /// Playback actions: transport, seeking, and row navigation.
     fn handle_playback_action(&mut self, action: PlaybackAction) {
         match action {
+            PlaybackAction::AuditionPatch {
+                patch,
+                pitch,
+                depth,
+            } => self.audition_patch(&patch, pitch, depth),
             PlaybackAction::NextDelay => self.delay_navigate(false),
             PlaybackAction::Play => self.do_play(),
             PlaybackAction::PlaySeam => self.do_play_seam(),

@@ -1210,6 +1210,11 @@ impl VgmStudioApp {
             if input.consume_shortcut(&menus::DRO_INFO) {
                 actions.push(Action::Edit(EditAction::OpenDroInfo));
             }
+            if input.consume_shortcut(&menus::INSTRUMENTS) {
+                actions.push(Action::Edit(EditAction::OpenInstruments {
+                    merge_modulator_level: false,
+                }));
+            }
             if input.consume_shortcut(&menus::HELP) {
                 actions.push(Action::Ui(UiAction::Help));
             }
@@ -1352,16 +1357,31 @@ impl VgmStudioApp {
         self.boost_ceiling = self.audio.min_engaged_boost();
 
         let playing = self.audio.is_playing();
+        // An Instruments-dialog audition holds the output for a note's length.
+        // Its clock is not the song's, so none of the position tracking below
+        // applies; it ends with its note, or with the dialog that started it.
+        let auditioning = self.auditioning;
+        if auditioning {
+            if !playing || self.audio.is_finished() || self.dialogs.instruments.is_none() {
+                self.end_audition();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         // The loop indicator (drawn by the transport deck) and the position
         // panel's looping gate track the same fact: a loop actively repeating in
         // the editor. The scaled total, not the user's pick: the numerator counts
         // passes the engine derives from the same scaled count, so the two agree.
-        self.loop_progress = (self.active_tab == AppTab::Editor && self.loop_enabled && playing)
-            .then(|| self.audio.position())
-            .flatten()
-            .map(|position| (position.loop_iteration, self.loop_total));
+        self.loop_progress =
+            (self.active_tab == AppTab::Editor && self.loop_enabled && playing && !auditioning)
+                .then(|| self.audio.position())
+                .flatten()
+                .map(|position| (position.loop_iteration, self.loop_total));
         self.position.set_looping(self.loop_progress.is_some());
-        if self.active_tab == AppTab::Editor {
+        if auditioning {
+            // The audition was dealt with above; the song's cursor stands still.
+            self.was_playing = false;
+        } else if self.active_tab == AppTab::Editor {
             // One more update after playback ends, so the readout and cursor land
             // on the exact final position instead of freezing a buffer short of
             // it.
@@ -1400,12 +1420,14 @@ impl VgmStudioApp {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        self.was_playing = playing;
+        // An audition is not the song playing: when it stops there is no final
+        // song position to land on.
+        self.was_playing = playing && !auditioning;
         // The cursor's phosphor afterglow: record its position while playing,
         // age the ghosts out, and keep the repaints coming while any still glow
         // (so the trail finishes fading after playback stops).
         let now = ctx.input(|input| input.time);
-        if playing && self.active_tab == AppTab::Editor {
+        if playing && !auditioning && self.active_tab == AppTab::Editor {
             self.waveform.record_trail(now);
         }
         if self.waveform.prune_trail(now) {

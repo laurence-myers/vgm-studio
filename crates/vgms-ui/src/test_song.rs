@@ -242,6 +242,102 @@ pub(crate) fn looping_vgm() -> VgmFile {
     vgms_core::vgm::file::read("looping.vgm", &looping_vgm_bytes()).unwrap()
 }
 
+/// A three-instrument YMF262 song for the Instruments dialog: a two-operator
+/// lead played at two velocities on two channels (once with a vibrato toggled
+/// mid-note), a four-operator pad, and a rhythm-mode snare. The only fixture
+/// with a four-operator or a rhythm voice in it -- every checked-in rip is OPL2.
+pub(crate) fn instruments_vgm_bytes() -> Vec<u8> {
+    use vgms_core::Bank;
+    use vgms_core::opl_patch::slots::{ChannelId, OPERATOR_REGISTERS};
+
+    fn write(stream: &mut Vec<u8>, bank: Bank, reg: u8, value: u8) {
+        let opcode = if bank == Bank::Low { 0x5E } else { 0x5F };
+        stream.extend_from_slice(&[opcode, reg, value]);
+    }
+    fn load(stream: &mut Vec<u8>, channel: u8, ops: [[u8; 5]; 2], fb_conn: u8) {
+        let slots = ChannelId::new(Bank::Low, channel).slots();
+        for (slot, bytes) in slots.iter().zip(ops) {
+            for (base, value) in OPERATOR_REGISTERS.iter().zip(bytes) {
+                write(stream, Bank::Low, base + slot, value);
+            }
+        }
+        write(stream, Bank::Low, 0xC0 + channel, fb_conn);
+    }
+    fn wait(stream: &mut Vec<u8>, samples: u16) {
+        stream.push(0x61);
+        stream.extend_from_slice(&samples.to_le_bytes());
+    }
+
+    let lead = [
+        [0x21, 0x1A, 0xF2, 0x53, 0x01],
+        [0x01, 0x00, 0xF3, 0x74, 0x00],
+    ];
+    let mut quiet_lead = lead;
+    quiet_lead[1][1] = 0x12;
+    let pad_a = [
+        [0x02, 0x24, 0x64, 0x35, 0x00],
+        [0x01, 0x08, 0x75, 0x46, 0x02],
+    ];
+    let pad_b = [
+        [0x01, 0x30, 0x53, 0x24, 0x04],
+        [0x01, 0x00, 0x84, 0x57, 0x00],
+    ];
+    let hat_and_snare = [
+        [0x01, 0x05, 0xF7, 0xB5, 0x00],
+        [0x02, 0x04, 0xF8, 0xA6, 0x00],
+    ];
+
+    let mut stream = Vec::new();
+    // OPL3 mode, and channels 1 and 4 paired for the pad.
+    write(&mut stream, Bank::High, 0x05, 0x01);
+    write(&mut stream, Bank::High, 0x04, 0x01);
+    load(&mut stream, 0, pad_a, 0x31);
+    load(&mut stream, 3, pad_b, 0x30);
+    load(&mut stream, 1, lead, 0x38);
+    load(&mut stream, 2, quiet_lead, 0x38);
+    load(&mut stream, 7, hat_and_snare, 0x30);
+    write(&mut stream, Bank::Low, 0xBD, 0x20);
+
+    // The lead, loud, with a vibrato switched on part-way through.
+    write(&mut stream, Bank::Low, 0xA1, 0x98);
+    write(&mut stream, Bank::Low, 0xB1, 0x31);
+    wait(&mut stream, 8820);
+    write(&mut stream, Bank::Low, 0x24, 0x41);
+    wait(&mut stream, 8820);
+    write(&mut stream, Bank::Low, 0xB1, 0x11);
+    // The pad, and the lead again, quieter, on another channel.
+    write(&mut stream, Bank::Low, 0xA0, 0x58);
+    write(&mut stream, Bank::Low, 0xB0, 0x2D);
+    write(&mut stream, Bank::Low, 0xA2, 0xCA);
+    write(&mut stream, Bank::Low, 0xB2, 0x31);
+    wait(&mut stream, 17640);
+    write(&mut stream, Bank::Low, 0xB2, 0x11);
+    // The snare, twice.
+    for _ in 0..2 {
+        write(&mut stream, Bank::Low, 0xBD, 0x28);
+        wait(&mut stream, 4410);
+        write(&mut stream, Bank::Low, 0xBD, 0x20);
+        wait(&mut stream, 4410);
+    }
+    write(&mut stream, Bank::Low, 0xB0, 0x0D);
+    wait(&mut stream, 8820);
+
+    let mut bytes = synthesise_header();
+    // The YMF262 clock field (spec offset 0x5C), in place of the YM3812's.
+    bytes[0x5C..0x60].copy_from_slice(&14_318_180u32.to_le_bytes());
+    bytes.extend_from_slice(&stream);
+    bytes.push(0x66); // end marker
+    let eof = (bytes.len() - 0x04) as u32;
+    bytes[0x04..0x08].copy_from_slice(&eof.to_le_bytes());
+    let file = vgms_core::vgm::file::read("instruments.vgm", &bytes).expect("a walkable OPL3 VGM");
+    vgms_core::vgm::file::write(&file).expect("the OPL3 VGM writes back")
+}
+
+/// [`instruments_vgm_bytes`] read as a [`VgmFile`], the way the editor holds it.
+pub(crate) fn instruments_vgm() -> VgmFile {
+    vgms_core::vgm::file::read("instruments.vgm", &instruments_vgm_bytes()).unwrap()
+}
+
 /// A DRO v2 song whose first instruction is a delay and whose header length
 /// disagrees with the summed delays -- both load-time warnings at once.
 pub(crate) fn bogus_leading_delay_song() -> DroSong {

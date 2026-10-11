@@ -83,6 +83,12 @@ pub enum EditAction {
     OpenEditTag,
     OpenFindRegister,
     OpenGoto,
+    /// Open the Instruments dialog on the patches the OPL song plays.
+    /// `merge_modulator_level` is how the extractor is asked to tell them
+    /// apart; the dialog re-emits this to reopen itself on the other answer.
+    OpenInstruments {
+        merge_modulator_level: bool,
+    },
     OpenVgmMetadata,
     /// Strip redundant register writes and merge the delays left behind (VGM only).
     OptimizeVgm,
@@ -366,6 +372,14 @@ pub enum PackAction {
 /// Variants are alphabetical.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackAction {
+    /// Play one OPL patch on its own, once: the Instruments dialog's Audition.
+    /// `depth` is the chip's tremolo/vibrato depth bits (`0xBD` bits 7-6), which
+    /// are not the patch's but change how its LFOs sound.
+    AuditionPatch {
+        patch: Box<vgms_core::opl_patch::OplPatch>,
+        pitch: vgms_core::opl_patch::Pitch,
+        depth: u8,
+    },
     NextDelay,
     Play,
     /// Play the loop join: `tail_length` ms before the loop end, looping, so the

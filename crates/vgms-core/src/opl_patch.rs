@@ -25,14 +25,19 @@
 //! | [`slots`] | which operator slots and registers belong to which voice |
 //! | [`patch`] | the patch itself, its fields, and its identity |
 //! | [`extract`] | the key-on-edge walker that yields a [`PatchSet`] |
+//! | [`audition`] | a one-note VGM for hearing a patch on its own |
 
+pub mod audition;
 pub mod extract;
 pub mod patch;
 pub mod slots;
 
+pub use audition::{Audition, audition_vgm};
 pub use extract::{
     AutomationEvent, ExtractOptions, ExtractWarning, NoteInstance, PatchEntry, PatchId, PatchSet,
     Pitch, extract, extract_vgm,
 };
-pub use patch::{FieldSet, OpField, Operator, OplPatch, PatchField, PatchIdentity, PatchKind};
+pub use patch::{
+    FieldSet, OpField, Operator, OplPatch, PatchField, PatchIdentity, PatchKind, WAVEFORM_NAMES,
+};
 pub use slots::{ChannelId, DrumKind};

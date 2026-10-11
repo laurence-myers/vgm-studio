@@ -167,6 +167,10 @@ const SECTIONS: &[Section] = &[
                 Keys::Bound(&[menus::SET_LOOP_END]),
                 "Set the loop end just past the selected row",
             ),
+            (
+                Keys::Bound(&[menus::INSTRUMENTS]),
+                "The instruments an OPL song plays (OPL2 and OPL3 only)",
+            ),
             (Keys::Bound(&[menus::SAVE]), "Save"),
             (Keys::Bound(&[menus::SAVE_AS]), "Save as..."),
         ],

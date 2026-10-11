@@ -232,6 +232,7 @@ impl VgmStudioApp {
             is_dro_v2: self.editor.dro_song().is_some_and(|song| {
                 song.file_type == SongFileType::Dro && song.file_version == DRO_FILE_V2
             }),
+            is_opl: self.editor.is_opl(),
             // Shown for an empty editor too, so the File menu looks as it always
             // has with nothing loaded; the click is gated by require_renderable.
             can_render: self.editor.capabilities().renderable || !self.editor.has_document(),
