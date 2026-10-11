@@ -39,7 +39,7 @@ pub mod wopl;
 pub use audition::{Audition, audition_vgm};
 pub use extract::{
     AutomationEvent, ExtractOptions, ExtractWarning, NoteInstance, PatchEntry, PatchId, PatchSet,
-    Pitch, extract, extract_vgm,
+    Pitch, PitchEvent, extract, extract_vgm,
 };
 pub use patch::{
     FieldSet, OpField, Operator, OplPatch, PatchField, PatchIdentity, PatchKind, WAVEFORM_NAMES,

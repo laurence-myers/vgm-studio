@@ -82,6 +82,16 @@ pub struct AutomationEvent {
     pub value: u8,
 }
 
+/// A sounding note's pitch changing without a new key-on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PitchEvent {
+    /// The instruction that completed the change.
+    pub index: usize,
+    /// How long after the note began, in samples at 44100 Hz.
+    pub offset_samples: u32,
+    pub pitch: Pitch,
+}
+
 /// One keyed note: where it is in the stream, and which patch it plays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteInstance {
@@ -108,7 +118,51 @@ pub struct NoteInstance {
     /// Whether the note began as a patch change under a held key rather than a
     /// key-on.
     pub legato: bool,
+    /// Each operator's total level at the snapshot, in [`OplPatch::ops`] order.
+    /// A patch keeps only the loudest note's; a level that changes mid-note is
+    /// measured against the note's own.
+    pub op_levels: [u8; 4],
     pub automation: Vec<AutomationEvent>,
+    /// The pitches a melodic note moved to while held: bends, slides, software
+    /// vibrato. Recorded, and never rewritten. Empty for a drum.
+    pub pitch_events: Vec<PitchEvent>,
+}
+
+impl NoteInstance {
+    /// A note that has just been keyed and not yet snapshotted.
+    fn starting(
+        kind: PatchKind,
+        channel: ChannelId,
+        index: usize,
+        start_samples: u64,
+        legato: bool,
+    ) -> Self {
+        Self {
+            patch: usize::MAX,
+            channel,
+            kind,
+            index,
+            start_samples,
+            end_index: None,
+            end_samples: None,
+            pitch: Pitch::default(),
+            level: 0,
+            level_range: (0, 0),
+            legato,
+            op_levels: [0; 4],
+            automation: Vec::new(),
+            pitch_events: Vec::new(),
+        }
+    }
+
+    /// The pitch the note was at once its `pitch_events` up to `count` had
+    /// happened.
+    fn pitch_after(&self, count: usize) -> Pitch {
+        count
+            .checked_sub(1)
+            .and_then(|last| self.pitch_events.get(last))
+            .map_or(self.pitch, |event| event.pitch)
+    }
 }
 
 /// One instrument, and what was learned about how the song uses it.
@@ -191,6 +245,11 @@ pub struct PatchSet {
     pub patches: Vec<PatchEntry>,
     /// In stream order.
     pub notes: Vec<NoteInstance>,
+    /// The song's driver tick, in samples at 44100 Hz: how often its player
+    /// ran, estimated from the waits between bursts of writes. What a note's
+    /// automation offsets are rounded to when notes are compared. A stream with
+    /// no waits to judge by reports a 60 Hz frame (735).
+    pub tick_samples: u32,
     pub warnings: Vec<ExtractWarning>,
     /// Groups of patches that differ only in a modulator's level -- likely one
     /// instrument whose driver scales the modulator with velocity. Empty when
@@ -291,6 +350,8 @@ struct Active {
     burst_changed: bool,
     /// The note's automation length when the burst began.
     burst_events_from: usize,
+    /// The note's pitch-event count when the burst began.
+    burst_pitch_from: usize,
 }
 
 impl Active {
@@ -324,12 +385,56 @@ impl Active {
                 .all(|groups| groups & LEGATO_GROUPS == LEGATO_GROUPS)
     }
 
-    fn end_burst(&mut self, events: usize) {
+    fn end_burst(&mut self, events: usize, pitches: usize) {
         self.burst_first = None;
         self.burst_groups = [0; 4];
         self.burst_changed = false;
         self.burst_events_from = events;
+        self.burst_pitch_from = pitches;
     }
+}
+
+/// The tick a stream with no usable gaps is given: a 60 Hz frame.
+const DEFAULT_TICK: u32 = 735;
+/// Gaps shorter than this (2 ms) are not driver ticks: a capture's own
+/// sub-tick jitter, or a logger splitting one burst.
+const SHORTEST_TICK: u64 = 88;
+
+/// The song's driver tick, in samples, from how long it waits between bursts
+/// of writes.
+///
+/// Not simply the commonest wait. A VGM logged at a frame rate has exact
+/// waits, but a DOSBox capture times a 70 Hz driver in whole milliseconds and
+/// so alternates 14 and 15; and a slow tune writes on every other tick, making
+/// *two* ticks the commonest wait. So gaps are grouped with a one-eighth
+/// tolerance either way, the tick is the *shortest* group at least a tenth as
+/// popular as the most popular, and its length is that group's mean.
+fn estimate_tick(gaps: &HashMap<u64, u32>) -> u32 {
+    let mut sorted: Vec<(u64, u64)> = gaps
+        .iter()
+        .filter(|&(&gap, _)| gap >= SHORTEST_TICK)
+        .map(|(&gap, &count)| (gap, u64::from(count)))
+        .collect();
+    sorted.sort_unstable();
+    // How many gaps fall near `gap`, and their total length.
+    let near = |gap: u64| {
+        sorted
+            .iter()
+            .filter(|&&(other, _)| other * 8 >= gap * 7 && other * 8 <= gap * 9)
+            .fold((0u64, 0u64), |(count, total), &(other, n)| {
+                (count + n, total + other * n)
+            })
+    };
+    let Some(most) = sorted.iter().map(|&(gap, _)| near(gap).0).max() else {
+        return DEFAULT_TICK;
+    };
+    sorted
+        .iter()
+        .map(|&(gap, _)| near(gap))
+        .find(|&(count, _)| count * 10 >= most)
+        .map_or(DEFAULT_TICK, |(count, total)| {
+            u32::try_from((total + count / 2) / count).unwrap_or(DEFAULT_TICK)
+        })
 }
 
 /// A voice read off the register shadow.
@@ -375,6 +480,10 @@ struct Walker {
     pair_keyed: usize,
     rhythm_keyed: usize,
     compat_high_notes: usize,
+    /// Samples waited since the last write.
+    idle: u64,
+    /// How often each wait between two bursts of writes occurred, by length.
+    gaps: HashMap<u64, u32>,
 }
 
 impl Walker {
@@ -395,6 +504,8 @@ impl Walker {
             pair_keyed: 0,
             rhythm_keyed: 0,
             compat_high_notes: 0,
+            idle: 0,
+            gaps: HashMap::new(),
         }
     }
 
@@ -453,6 +564,11 @@ impl Walker {
         if self.opl_type == OplType::Opl2 && bank == Bank::High {
             return;
         }
+        // A wait that ends in a write is a gap between two bursts.
+        if self.idle > 0 {
+            *self.gaps.entry(self.idle).or_default() += 1;
+            self.idle = 0;
+        }
         let previous = self.reg(bank, reg);
         match reg {
             0x20..=0x35 | 0x40..=0x55 | 0x60..=0x75 | 0x80..=0x95 | 0xE0..=0xF5 => {
@@ -482,10 +598,17 @@ impl Walker {
                 self.store(bank, reg, value);
                 self.operator_written(index, bank, group, slot, previous, value);
             }
-            0xA0..=0xA8 => self.store(bank, reg, value),
-            0xB0..=0xB8 => {
+            0xA0..=0xA8 => {
                 self.store(bank, reg, value);
-                self.key_written(index, ChannelId::new(bank, reg - KEY_ON), value);
+                self.pitch_written(index, ChannelId::new(bank, reg - FREQUENCY_LOW));
+            }
+            0xB0..=0xB8 => {
+                let channel = ChannelId::new(bank, reg - KEY_ON);
+                self.store(bank, reg, value);
+                self.key_written(index, channel, value);
+                // After the key edge: a key-on has just made the note pending,
+                // and a key-off has ended it, so only a held note sees this.
+                self.pitch_written(index, channel);
             }
             PERCUSSION_REGISTER => {
                 // Port 1's 0xBD is not connected on a YMF262.
@@ -612,6 +735,39 @@ impl Walker {
         u32::try_from(self.now - self.notes[note].start_samples).unwrap_or(u32::MAX)
     }
 
+    /// The pitch `channel`'s two frequency registers hold between them.
+    fn pitch_of(&self, channel: ChannelId) -> Pitch {
+        let high = self.reg(channel.bank, KEY_ON + channel.index);
+        Pitch {
+            fnum: u16::from(self.reg(channel.bank, FREQUENCY_LOW + channel.index))
+                | u16::from(high & 0x03) << 8,
+            block: (high >> 2) & 0x07,
+        }
+    }
+
+    /// A frequency register of `channel` was written: if a melodic note is
+    /// held there and its pitch moved, that is a bend, a slide or a vibrato.
+    fn pitch_written(&mut self, index: usize, channel: ChannelId) {
+        let Some(active) = self
+            .active
+            .iter()
+            .find(|active| active.is_melodic() && active.channel == channel && !active.pending)
+            .copied()
+        else {
+            return;
+        };
+        let pitch = self.pitch_of(channel);
+        let offset_samples = self.offset_into(active.note);
+        let note = &mut self.notes[active.note];
+        if note.pitch_after(note.pitch_events.len()) != pitch {
+            note.pitch_events.push(PitchEvent {
+                index,
+                offset_samples,
+                pitch,
+            });
+        }
+    }
+
     fn key_written(&mut self, index: usize, channel: ChannelId, value: u8) {
         let flat = channel.flat();
         let was = self.key[flat];
@@ -721,20 +877,9 @@ impl Walker {
             self.compat_high_notes += 1;
         }
         let note = self.notes.len();
-        self.notes.push(NoteInstance {
-            patch: usize::MAX,
-            channel,
-            kind,
-            index,
-            start_samples: self.now,
-            end_index: None,
-            end_samples: None,
-            pitch: Pitch::default(),
-            level: 0,
-            level_range: (0, 0),
-            legato,
-            automation: Vec::new(),
-        });
+        self.notes.push(NoteInstance::starting(
+            kind, channel, index, self.now, legato,
+        ));
         self.active.push(Active {
             note,
             kind,
@@ -746,6 +891,7 @@ impl Walker {
             burst_groups: [0; 4],
             burst_changed: false,
             burst_events_from: 0,
+            burst_pitch_from: 0,
         });
     }
 
@@ -768,9 +914,9 @@ impl Walker {
         } else {
             // No time passed between these writes and the release, so they
             // changed nothing that was heard -- they are the next note arriving.
-            self.notes[active.note]
-                .automation
-                .truncate(active.burst_events_from);
+            let note = &mut self.notes[active.note];
+            note.automation.truncate(active.burst_events_from);
+            note.pitch_events.truncate(active.burst_pitch_from);
         }
         let note = &mut self.notes[active.note];
         note.end_index = Some(index);
@@ -786,13 +932,23 @@ impl Walker {
                 self.active[at].pending = false;
             } else if active.is_legato_change() {
                 self.split_legato(at);
-            } else if self.notes[active.note].automation.len() > active.burst_events_from {
-                let level = self.snapshot(active.kind, active.channel).patch.level();
-                let range = &mut self.notes[active.note].level_range;
-                *range = (range.0.min(level), range.1.max(level));
+            } else {
+                if self.notes[active.note].automation.len() > active.burst_events_from {
+                    let level = self.snapshot(active.kind, active.channel).patch.level();
+                    let range = &mut self.notes[active.note].level_range;
+                    *range = (range.0.min(level), range.1.max(level));
+                }
+                // A pitch is two registers, so one change can be two writes;
+                // only where the burst left it was ever heard.
+                let pitches = &mut self.notes[active.note].pitch_events;
+                if pitches.len() > active.burst_pitch_from + 1 {
+                    let last = pitches.len() - 1;
+                    pitches.drain(active.burst_pitch_from..last);
+                }
             }
-            let events = self.notes[self.active[at].note].automation.len();
-            self.active[at].end_burst(events);
+            let note = &self.notes[self.active[at].note];
+            let (events, pitches) = (note.automation.len(), note.pitch_events.len());
+            self.active[at].end_burst(events, pitches);
         }
     }
 
@@ -805,23 +961,17 @@ impl Walker {
             .expect("a burst that changed something has a first write");
         let old = &mut self.notes[active.note];
         old.automation.truncate(active.burst_events_from);
+        old.pitch_events.truncate(active.burst_pitch_from);
         old.end_index = Some(first);
         old.end_samples = Some(self.now);
         let note = self.notes.len();
-        self.notes.push(NoteInstance {
-            patch: usize::MAX,
-            channel: active.channel,
-            kind: active.kind,
-            index: first,
-            start_samples: self.now,
-            end_index: None,
-            end_samples: None,
-            pitch: Pitch::default(),
-            level: 0,
-            level_range: (0, 0),
-            legato: true,
-            automation: Vec::new(),
-        });
+        self.notes.push(NoteInstance::starting(
+            active.kind,
+            active.channel,
+            first,
+            self.now,
+            true,
+        ));
         self.active[at].note = note;
         let active = self.active[at];
         self.take_snapshot(&active);
@@ -833,6 +983,7 @@ impl Walker {
         }
         self.settle();
         self.now += samples;
+        self.idle += samples;
     }
 
     /// The waveform an operator actually plays, and whether that is less than
@@ -933,6 +1084,7 @@ impl Walker {
         note.pitch = snapshot.pitch;
         note.level = level;
         note.level_range = (level, level);
+        note.op_levels = snapshot.patch.ops.map(Operator::level);
     }
 
     fn finish(mut self) -> PatchSet {
@@ -1060,6 +1212,7 @@ impl Walker {
             notes,
             warnings,
             families,
+            tick_samples: estimate_tick(&self.gaps),
         }
     }
 }
@@ -1712,6 +1865,118 @@ mod tests {
         let set = song.extract(OplType::Opl2);
         assert_eq!(set.notes.len(), 1);
         assert_eq!(set.notes[0].end_samples, Some(800));
+        // The first write repeats the key-on pitch and the last arrives with
+        // the key-off, so six of the eight are bends that were heard.
+        let bends = &set.notes[0].pitch_events;
+        assert_eq!(bends.len(), 6);
+        assert_eq!(bends[0].offset_samples, 200);
+        assert_eq!(
+            bends[0].pitch,
+            Pitch {
+                fnum: 0x199,
+                block: 4
+            }
+        );
+        assert_eq!(bends[5].pitch.fnum, 0x19E);
+        // Bending is not a change to the instrument.
+        assert!(set.notes[0].automation.is_empty());
+        assert!(set.patches[0].mutated_fields.is_empty());
+    }
+
+    /// A pitch is two registers. A change that needs both is one event, at the
+    /// pitch the pair of writes left -- not a stop at the half-written one.
+    #[test]
+    fn a_pitch_change_across_both_registers_is_one_event() {
+        let mut song = Song::default();
+        song.load(Bank::Low, 0, PIANO_MOD, PIANO_CAR, 0x08)
+            .key_on(Bank::Low, 0)
+            .wait(500)
+            // Up an octave and to another frequency number, key still held.
+            .low(0xA0, 0x41)
+            .low(0xB0, 0x36)
+            .wait(500);
+        let set = song.extract(OplType::Opl2);
+        assert_eq!(set.notes.len(), 1);
+        let events = &set.notes[0].pitch_events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].pitch,
+            Pitch {
+                fnum: 0x241,
+                block: 5
+            }
+        );
+        assert_eq!(events[0].offset_samples, 500);
+    }
+
+    #[test]
+    fn a_drum_has_no_pitch_events() {
+        let snare = [0x02, 0x00, 0xF8, 0xA6, 0x00];
+        let mut song = Song::default();
+        song.load(Bank::Low, 7, PIANO_MOD, snare, 0x00)
+            .low(0xBD, 0x28)
+            .wait(200)
+            .low(0xA7, 0x55)
+            .wait(200);
+        let set = song.extract(OplType::Opl2);
+        assert_eq!(set.notes.len(), 1);
+        assert!(set.notes[0].pitch_events.is_empty());
+    }
+
+    #[test]
+    fn each_note_keeps_its_own_operator_levels() {
+        let mut song = Song::default();
+        for level in [0x00, 0x10] {
+            song.load(
+                Bank::Low,
+                0,
+                PIANO_MOD,
+                carrier_level(PIANO_CAR, level),
+                0x08,
+            )
+            .key_on(Bank::Low, 0)
+            .wait(500)
+            .key_off(Bank::Low, 0)
+            .wait(50);
+        }
+        let set = song.extract(OplType::Opl2);
+        assert_eq!(set.patches.len(), 1);
+        assert_eq!(set.notes[0].op_levels, [0x1A, 0x00, 0, 0]);
+        assert_eq!(set.notes[1].op_levels, [0x1A, 0x10, 0, 0]);
+    }
+
+    fn gaps(counts: &[(u64, u32)]) -> HashMap<u64, u32> {
+        counts.iter().copied().collect()
+    }
+
+    #[test]
+    fn the_tick_is_the_shortest_wait_the_song_keeps_making() {
+        // A VGM logged at 60 Hz: exact.
+        assert_eq!(estimate_tick(&gaps(&[(735, 900)])), 735);
+        // A DOSBox capture of a 70 Hz driver, timed in whole milliseconds: 14
+        // and 15 ms alternate. The tick is their mean, not either.
+        assert_eq!(estimate_tick(&gaps(&[(617, 500), (661, 500)])), 639);
+        // A slow tune that mostly writes every other tick still has a tick.
+        assert_eq!(estimate_tick(&gaps(&[(735, 100), (1470, 600)])), 735);
+        // One stray short wait is not a tick...
+        assert_eq!(estimate_tick(&gaps(&[(200, 3), (735, 900)])), 735);
+        // ...nor is a capture's sub-tick jitter, however common.
+        assert_eq!(estimate_tick(&gaps(&[(44, 5000), (735, 900)])), 735);
+        // Nothing to judge by: a 60 Hz frame.
+        assert_eq!(estimate_tick(&gaps(&[])), 735);
+    }
+
+    #[test]
+    fn a_songs_tick_is_read_from_its_waits() {
+        let mut song = Song::default();
+        song.load(Bank::Low, 0, PIANO_MOD, PIANO_CAR, 0x08);
+        for _ in 0..20 {
+            song.key_on(Bank::Low, 0)
+                .wait(882)
+                .key_off(Bank::Low, 0)
+                .wait(882);
+        }
+        assert_eq!(song.extract(OplType::Opl2).tick_samples, 882);
     }
 
     #[test]
