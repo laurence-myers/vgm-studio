@@ -17,7 +17,7 @@ use egui_extras::{Column, TableBuilder};
 use vgms_core::OplType;
 use vgms_core::opl_patch::wopl::{self, WoplInstrument};
 use vgms_core::opl_patch::{
-    OpField, OplPatch, PatchEntry, PatchField, PatchKind, PatchSet, WAVEFORM_NAMES,
+    OpField, OplPatch, PatchEntry, PatchField, PatchId, PatchKind, PatchSet, WAVEFORM_NAMES,
 };
 
 use crate::action::{Action, EditAction, FileAction, PlaybackAction};
@@ -39,18 +39,89 @@ pub struct InstrumentsDialog {
     selected: usize,
     /// The song's file name, which an exported bank is named after.
     song_name: String,
+    /// Whether the song is a DRO, which applying an edit turns into a VGM.
+    converts: bool,
 }
 
 impl InstrumentsDialog {
     #[must_use]
-    pub fn new(set: Arc<PatchSet>, song_name: &str) -> Self {
+    pub fn new(set: Arc<PatchSet>, song_name: &str, converts: bool) -> Self {
         Self {
             names: set.patches.iter().map(|entry| entry.name.clone()).collect(),
             patches: set.patches.iter().map(|entry| entry.patch).collect(),
             selected: 0,
             song_name: song_name.to_owned(),
+            converts,
             set,
         }
+    }
+
+    /// Takes on the names and the selection of the dialog this one replaces,
+    /// after an apply rebuilt it on the rewritten song. Dropped if the song now
+    /// has a different number of instruments -- an edit can make two the same
+    /// -- since the names would no longer line up.
+    pub fn carry_over(&mut self, names: Vec<String>, selected: usize) {
+        if names.len() == self.names.len() {
+            self.names = names;
+            self.selected = selected.min(self.patches.len().saturating_sub(1));
+        }
+    }
+
+    /// The instruments that differ from what was extracted, with what they
+    /// should become.
+    #[must_use]
+    pub fn edits(&self) -> Vec<(PatchId, OplPatch)> {
+        self.set
+            .patches
+            .iter()
+            .zip(&self.patches)
+            .enumerate()
+            .filter(|(_, (entry, patch))| entry.patch != **patch)
+            .map(|(id, (_, patch))| (id, *patch))
+            .collect()
+    }
+
+    /// Loads `instrument` over the selected one's working copy, taking its name
+    /// too if it has one.
+    ///
+    /// # Errors
+    /// If the file's instrument is a different kind of voice from the selected
+    /// one: a rewrite cannot turn a two-operator note into a four-operator one.
+    pub fn replace_selected(&mut self, instrument: &WoplInstrument) -> Result<(), String> {
+        let Some(current) = self.patches.get(self.selected) else {
+            return Err(crate::strings::INSTRUMENTS_NONE.to_owned());
+        };
+        let Some(patch) = instrument.patch() else {
+            return Err(crate::strings::instruments_wrong_kind(
+                "blank",
+                current.kind.name(),
+            ));
+        };
+        if patch.kind != current.kind {
+            return Err(crate::strings::instruments_wrong_kind(
+                patch.kind.name(),
+                current.kind.name(),
+            ));
+        }
+        self.patches[self.selected] = patch;
+        if !instrument.name.trim().is_empty() {
+            self.names[self.selected] = instrument.name.clone();
+        }
+        Ok(())
+    }
+
+    /// Asks the app to rewrite the song with every edit made here.
+    fn on_apply(&self, actions: &mut Vec<Action>) {
+        let edits = self.edits();
+        if edits.is_empty() {
+            return;
+        }
+        actions.push(Action::Edit(EditAction::ApplyInstruments {
+            set: Arc::clone(&self.set),
+            edits,
+            names: self.names.clone(),
+            selected: self.selected,
+        }));
     }
 
     /// How many instruments the dialog lists.
@@ -151,6 +222,9 @@ impl InstrumentsDialog {
         // works from values read here and reports its clicks through cells.
         let has_selection = !self.set.is_empty();
         let edited = has_selection && self.is_edited(self.selected);
+        let any_edited = !self.edits().is_empty();
+        let apply = std::cell::Cell::new(false);
+        let replace = std::cell::Cell::new(false);
         let close = std::cell::Cell::new(false);
         let audition = std::cell::Cell::new(false);
         let reset = std::cell::Cell::new(false);
@@ -180,6 +254,13 @@ impl InstrumentsDialog {
                     if bevel::button(ui, palette, "Close").clicked() {
                         close.set(true);
                     }
+                    ui.add_enabled_ui(any_edited, |ui| {
+                        let button = bevel::button(ui, palette, "Apply to Song");
+                        if button.clicked() {
+                            apply.set(true);
+                        }
+                        button.on_hover_text(crate::strings::INSTRUMENTS_APPLY_HOVER);
+                    });
                     ui.add_enabled_ui(edited, |ui| {
                         if bevel::button(ui, palette, "Reset")
                             .on_hover_text(crate::strings::INSTRUMENTS_RESET_HOVER)
@@ -194,6 +275,11 @@ impl InstrumentsDialog {
                             audition.set(true);
                         }
                         button.on_hover_text(crate::strings::INSTRUMENTS_AUDITION_HOVER);
+                        let button = bevel::button(ui, palette, "Replace...");
+                        if button.clicked() {
+                            replace.set(true);
+                        }
+                        button.on_hover_text(crate::strings::INSTRUMENTS_REPLACE_HOVER);
                         let button = bevel::button(ui, palette, "Export All...");
                         if button.clicked() {
                             export_all.set(true);
@@ -208,6 +294,12 @@ impl InstrumentsDialog {
                 });
             },
         );
+        if apply.get() {
+            self.on_apply(actions);
+        }
+        if replace.get() {
+            actions.push(Action::File(FileAction::PickInstrument));
+        }
         if export_selected.get() {
             self.on_export_selected(actions);
         }
@@ -233,6 +325,9 @@ impl InstrumentsDialog {
             self.set.notes.len(),
         ))
         .on_hover_text(crate::strings::INSTRUMENTS_INTRO);
+        if self.converts {
+            ui.colored_label(palette.muted, crate::strings::INSTRUMENTS_DRO_CONVERTS);
+        }
         for warning in &self.set.warnings {
             ui.colored_label(palette.muted, warning.to_string());
         }
@@ -388,6 +483,20 @@ impl InstrumentsDialog {
         });
         for note in entry_notes(entry) {
             ui.colored_label(palette.muted, note);
+        }
+        // Editing a field the song itself rewrites mid-note only half works,
+        // and the place to say so is where the edit was made.
+        let clashing: Vec<String> = entry
+            .mutated_fields
+            .iter()
+            .filter(|&field| self.patches[selected].get(field) != entry.patch.get(field))
+            .map(|field| field_label(field, entry.patch.kind))
+            .collect();
+        if !clashing.is_empty() {
+            ui.colored_label(
+                palette.accent,
+                crate::strings::instruments_edit_mutated(&clashing.join(", ")),
+            );
         }
         ui.add_space(4.0);
 
@@ -625,7 +734,7 @@ mod tests {
     #[test]
     fn the_dialog_starts_on_the_extracted_patches() {
         let set = fixture_set();
-        let dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
+        let dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
         assert_eq!(dialog.patch_count(), 3);
         for (index, entry) in set.patches.iter().enumerate() {
             assert_eq!(dialog.patch(index), Some(&entry.patch));
@@ -637,7 +746,7 @@ mod tests {
     #[test]
     fn auditioning_plays_the_working_copy_at_the_reference_pitch() {
         let set = fixture_set();
-        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
         let waveform = PatchField::Op {
             op: 1,
             field: OpField::Waveform,
@@ -659,7 +768,7 @@ mod tests {
     #[test]
     fn exporting_the_selection_saves_the_working_copy_as_an_opli() {
         let set = fixture_set();
-        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
         dialog.select(1);
         dialog.names[1] = "Warm: Pad?".to_owned();
         dialog.set_field(PatchField::Feedback, 5);
@@ -688,7 +797,7 @@ mod tests {
     #[test]
     fn exporting_everything_saves_one_bank_named_after_the_song() {
         let set = fixture_set();
-        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
         dialog.names[0] = "Lead".to_owned();
 
         let mut actions = Vec::new();
@@ -715,6 +824,75 @@ mod tests {
             bank.percussion[0].instruments[38].patch(),
             Some(set.patches[2].patch)
         );
+    }
+
+    #[test]
+    fn applying_sends_only_the_instruments_that_changed() {
+        let set = fixture_set();
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
+        let mut actions = Vec::new();
+        dialog.on_apply(&mut actions);
+        assert!(actions.is_empty(), "nothing is edited yet");
+
+        dialog.select(2);
+        let decay = PatchField::Op {
+            op: 0,
+            field: OpField::Decay,
+        };
+        dialog.set_field(decay, 3);
+        dialog.names[2] = "Snare".to_owned();
+        dialog.on_apply(&mut actions);
+        let [
+            Action::Edit(EditAction::ApplyInstruments {
+                set: sent,
+                edits,
+                names,
+                selected,
+            }),
+        ] = &actions[..]
+        else {
+            panic!("expected an apply, got {actions:?}")
+        };
+        assert!(Arc::ptr_eq(sent, &set));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, 2);
+        assert_eq!(edits[0].1.get(decay), 3);
+        assert_eq!(names[2], "Snare");
+        assert_eq!(*selected, 2);
+    }
+
+    #[test]
+    fn a_reopened_dialog_keeps_its_names_and_selection() {
+        let set = fixture_set();
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
+        let names = vec!["Lead".to_owned(), "Pad".to_owned(), "Snare".to_owned()];
+        dialog.carry_over(names.clone(), 1);
+        assert_eq!(dialog.names, names);
+        assert_eq!(dialog.selected, 1);
+        // Names for a different number of instruments would not line up.
+        dialog.carry_over(vec!["Only".to_owned()], 0);
+        assert_eq!(dialog.names, names);
+    }
+
+    #[test]
+    fn replacing_from_a_file_takes_the_patch_and_its_name() {
+        let set = fixture_set();
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm", false);
+        let mut patch = set.patches[0].patch;
+        patch.set(PatchField::Feedback, 7);
+        dialog
+            .replace_selected(&WoplInstrument::from_patch("Buzz", &patch))
+            .unwrap();
+        assert_eq!(dialog.patch(0), Some(&patch));
+        assert_eq!(dialog.names[0], "Buzz");
+        assert_eq!(dialog.edits(), [(0, patch)]);
+
+        // A four-operator instrument cannot go where a two-operator one plays.
+        let pad = WoplInstrument::from_patch("Pad", &set.patches[1].patch);
+        let error = dialog.replace_selected(&pad).unwrap_err();
+        assert!(error.contains("4-op"), "{error}");
+        assert_eq!(dialog.patch(0), Some(&patch), "the slot is left as it was");
+        assert!(dialog.replace_selected(&WoplInstrument::blank()).is_err());
     }
 
     #[test]

@@ -65,6 +65,19 @@ pub enum Action {
 /// dialogs with their saves, and the find dialogs. Variants are alphabetical.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditAction {
+    /// Rewrite the song so each edited instrument plays as its replacement (the
+    /// Instruments dialog's Apply to Song). `set` is what the dialog was opened
+    /// on, which the rewrite checks is still the song's. `names` and `selected`
+    /// ride along only so the dialog can reopen as it was.
+    ApplyInstruments {
+        set: std::sync::Arc<vgms_core::opl_patch::PatchSet>,
+        edits: Vec<(
+            vgms_core::opl_patch::PatchId,
+            vgms_core::opl_patch::OplPatch,
+        )>,
+        names: Vec<String>,
+        selected: usize,
+    },
     /// Edit > Fix Header: audit the loaded VGM's header against its stream and
     /// offer to correct what disagrees.
     AuditHeader,
@@ -138,6 +151,9 @@ pub enum FileAction {
     OpenSplit,
     /// Open the Split Songs dialog (a long capture into its per-song files).
     OpenSplitSongs,
+    /// Open the file picker for an instrument file (`.opli`) to load into the
+    /// Instruments dialog's selected slot.
+    PickInstrument,
     /// Render the song to a WAV with the chosen options applied, then offer to
     /// save it. `boost` is already resolved to `1.0` when it was switched off.
     RenderWavSubmitted {

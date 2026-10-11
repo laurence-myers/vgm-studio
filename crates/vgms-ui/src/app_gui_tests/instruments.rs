@@ -258,6 +258,229 @@ fn exporting_an_instrument_asks_where_and_reports_it() {
     assert_eq!(harness.state().status, "Export cancelled.");
 }
 
+/// Edits the selected instrument's carrier attack through the open dialog.
+fn edit_attack(harness: &mut Harness<'static, VgmStudioApp>, value: u8) -> PatchField {
+    let attack = PatchField::Op {
+        op: 1,
+        field: OpField::Attack,
+    };
+    harness
+        .state_mut()
+        .dialogs
+        .instruments
+        .as_mut()
+        .unwrap()
+        .set_field(attack, value);
+    harness.run_steps(3);
+    attack
+}
+
+#[test]
+fn applying_an_edit_rewrites_the_song_and_can_be_undone() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    let original = harness.state().editor.vgm().unwrap().clone();
+    open_instruments(&mut harness);
+    assert!(
+        harness
+            .state()
+            .dialogs
+            .instruments
+            .as_ref()
+            .unwrap()
+            .edits()
+            .is_empty(),
+        "nothing to apply yet"
+    );
+    let attack = edit_attack(&mut harness, 6);
+
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
+    let app = harness.state();
+    assert_eq!(app.editor.undo_description(), Some("Edit Instruments"));
+    assert!(app.editor.is_dirty());
+    assert_eq!(
+        app.status,
+        "Edited 1 instrument across 2 note(s): 2 write(s) changed."
+    );
+    assert!(app.alerts.is_empty(), "nothing clamped, nothing to warn of");
+    // The dialog is back up on the rewritten song: the edit is now what the
+    // song plays, so there is nothing left to apply.
+    let dialog = app.dialogs.instruments.as_ref().unwrap();
+    assert_eq!(dialog.patch(0).unwrap().get(attack), 6);
+    assert!(dialog.edits().is_empty());
+    // The audio holds the old stream; the next Play must reload.
+    assert_eq!(app.audio_revision, None);
+    assert_eq!(handles.audio.borrow().load_count, 0);
+
+    harness.state_mut().dialogs.instruments = None;
+    act(&mut harness, Action::Edit(EditAction::Undo));
+    harness.run();
+    assert_eq!(harness.state().editor.vgm().unwrap(), &original);
+}
+
+/// The names typed into the dialog are for the export; an apply must not throw
+/// them away with the dialog it rebuilds.
+#[test]
+fn an_apply_keeps_the_dialogs_names_and_selection() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    {
+        let dialog = harness.state_mut().dialogs.instruments.as_mut().unwrap();
+        dialog.select(2);
+        dialog.set_field(
+            PatchField::Op {
+                op: 0,
+                field: OpField::Decay,
+            },
+            3,
+        );
+    }
+    harness.run_steps(3);
+    harness.get_by_label("Export...").click();
+    harness.run_steps(3);
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
+
+    // Still on the snare, which exports under the same name as before.
+    harness.get_by_label("Export...").click();
+    harness.run_steps(3);
+    let files = _handles.files.borrow();
+    let names: Vec<&str> = files
+        .save_requests
+        .iter()
+        .map(|request| match request {
+            SaveRequest::Dialog { suggested_name, .. } => suggested_name.as_str(),
+            SaveRequest::InPlace { .. } => "",
+        })
+        .collect();
+    assert_eq!(names, ["Ins 003.opli", "Ins 003.opli"]);
+}
+
+#[test]
+fn applying_to_a_dro_turns_it_into_a_vgm() {
+    let (mut harness, _handles) = harness_with_song(&tone_song());
+    open_instruments(&mut harness);
+    assert!(
+        harness
+            .query_by_label_contains("turns this song into a VGM")
+            .is_some(),
+        "the dialog says what applying will do to a DRO"
+    );
+    let attack = edit_attack(&mut harness, 6);
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
+
+    let app = harness.state();
+    assert!(app.editor.dro_song().is_none());
+    assert!(app.editor.vgm().is_some());
+    assert!(app.editor.is_dirty());
+    assert_eq!(app.editor.path, None, "there is no file for the VGM yet");
+    let dialog = app.dialogs.instruments.as_ref().unwrap();
+    assert_eq!(dialog.patch(0).unwrap().get(attack), 6);
+    // It is a VGM now, and says nothing more about converting.
+    assert!(
+        harness
+            .query_by_label_contains("turns this song into a VGM")
+            .is_none()
+    );
+}
+
+#[test]
+fn applying_stops_an_audition_first() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    edit_attack(&mut harness, 6);
+    harness.get_by_label("Audition").click();
+    harness.run_steps(3);
+    assert!(harness.state().auditioning);
+
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
+    assert!(!harness.state().auditioning);
+    assert!(!handles.audio.borrow().playing);
+    assert_eq!(
+        harness.state().editor.undo_description(),
+        Some("Edit Instruments")
+    );
+}
+
+#[test]
+fn replacing_from_a_file_loads_it_into_the_selected_slot() {
+    use vgms_core::opl_patch::wopl::{WoplInstrument, write_opli};
+
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    let lead = *harness
+        .state()
+        .dialogs
+        .instruments
+        .as_ref()
+        .unwrap()
+        .patch(0)
+        .unwrap();
+    let mut brighter = lead;
+    brighter.set(PatchField::Feedback, 7);
+
+    harness.get_by_label("Replace...").click();
+    harness.run_steps(3);
+    assert_eq!(handles.files.borrow().pick_instrument_calls, 1);
+    assert_eq!(
+        handles.files.borrow().pick_open_calls,
+        0,
+        "an instrument is never picked as a song"
+    );
+
+    handles
+        .files
+        .borrow_mut()
+        .picked_instruments
+        .push_back(Ok(PickedFile {
+            name: "Bright.opli".to_owned(),
+            path: None,
+            bytes: write_opli(&WoplInstrument::from_patch("Bright", &brighter)),
+        }));
+    harness.run_steps(3);
+    let app = harness.state();
+    let dialog = app.dialogs.instruments.as_ref().unwrap();
+    assert_eq!(dialog.patch(0), Some(&brighter));
+    assert_eq!(dialog.edits().len(), 1);
+    assert_eq!(
+        app.status,
+        "Loaded Bright.opli over the selected instrument."
+    );
+    assert_eq!(
+        app.editor.document_name(),
+        Some("instruments.vgm"),
+        "and the song is still the song"
+    );
+
+    // A file that is not an instrument, or is the wrong kind of voice, is
+    // refused with its reason and changes nothing.
+    let pad = *dialog.patch(1).unwrap();
+    for bytes in [
+        b"not an instrument".to_vec(),
+        write_opli(&WoplInstrument::from_patch("Pad", &pad)),
+    ] {
+        handles
+            .files
+            .borrow_mut()
+            .picked_instruments
+            .push_back(Ok(PickedFile {
+                name: "Other.opli".to_owned(),
+                path: None,
+                bytes,
+            }));
+        harness.run_steps(3);
+        let app = harness.state_mut();
+        let alert = app.alerts.pop_front().expect("a refusal is explained");
+        assert!(alert.message.contains("Other.opli"), "{}", alert.message);
+        assert_eq!(
+            app.dialogs.instruments.as_ref().unwrap().patch(0),
+            Some(&brighter)
+        );
+    }
+}
+
 #[test]
 fn snapshot_instruments_dialog() {
     let (mut harness, _handles) = build_sized(

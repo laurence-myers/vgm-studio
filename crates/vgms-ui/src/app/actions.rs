@@ -20,6 +20,12 @@ impl VgmStudioApp {
     /// dialogs with their saves, and the find dialogs.
     fn handle_edit_action(&mut self, action: EditAction) {
         match action {
+            EditAction::ApplyInstruments {
+                set,
+                edits,
+                names,
+                selected,
+            } => self.on_apply_instruments(&set, &edits, names, selected),
             EditAction::AuditHeader => self.audit_header(),
             EditAction::ConfirmFixHeader => {
                 let fixed = self.editor.fix_header();
@@ -326,6 +332,7 @@ impl VgmStudioApp {
             FileAction::OpenRenderWav => self.on_open_render_wav(),
             FileAction::OpenSplit => self.on_open_split(),
             FileAction::OpenSplitSongs => self.on_open_split_songs(),
+            FileAction::PickInstrument => self.files.pick_instrument(),
             FileAction::RenderWavSubmitted {
                 use_toggles,
                 use_panning,

@@ -827,6 +827,68 @@ pub(crate) const INSTRUMENTS_EXPORT_ALL_HOVER: &str = "Save every instrument, as
      first appearance, rhythm-mode drums at their General MIDI keys.";
 pub(crate) const APP_STATUS_INSTRUMENTS_OPL_ONLY: &str =
     "Instruments are read from OPL2 and OPL3 songs only.";
+pub(crate) const INSTRUMENTS_APPLY_HOVER: &str = "Rewrite the song so every note of each edited instrument plays the edit. \
+     Volume and anything the song changes mid-note keep their shape. Undoable.";
+pub(crate) const INSTRUMENTS_REPLACE_HOVER: &str =
+    "Load an OPLI instrument file over this instrument. It must be the same kind of voice.";
+pub(crate) const INSTRUMENTS_DRO_CONVERTS: &str = "A DRO cannot store an instrument edit: applying one turns this song into a VGM, \
+     as Convert to VGM would.";
+pub(crate) const APP_STATUS_INSTRUMENTS_UNCHANGED: &str =
+    "The edits change nothing the song plays.";
+pub(crate) const APP_INSTRUMENTS_APPLIED_TITLE: &str = "Instruments applied";
+
+pub(crate) fn instruments_edit_mutated(fields: &str) -> String {
+    format!(
+        "You changed something the song itself changes mid-note ({fields}). \
+         The song's own changes still happen, so the edit will not hold for the whole note."
+    )
+}
+pub(crate) fn instruments_wrong_kind(found: &str, wanted: &str) -> String {
+    format!("That file holds a {found} instrument; the one selected is a {wanted} voice.")
+}
+pub(crate) fn app_status_instruments_applied(
+    instruments: usize,
+    notes: usize,
+    rewritten: usize,
+    injected: usize,
+) -> String {
+    let instruments = if instruments == 1 {
+        "1 instrument".to_owned()
+    } else {
+        format!("{instruments} instruments")
+    };
+    let added = match injected {
+        0 => String::new(),
+        n => format!(", {n} added"),
+    };
+    format!("Edited {instruments} across {notes} note(s): {rewritten} write(s) changed{added}.")
+}
+pub(crate) fn app_instruments_applied_caveats(
+    clamped: usize,
+    waveform_unavailable: bool,
+) -> String {
+    let mut lines = Vec::new();
+    if clamped > 0 {
+        lines.push(format!(
+            "{clamped} value(s) the song writes ran past the end of their range and were held \
+             there -- a fade or a quiet note that could not get any quieter, for instance."
+        ));
+    }
+    if waveform_unavailable {
+        lines.push(
+            "An edit asked for a waveform this chip does not have in the mode the song leaves \
+             it in; the nearest it has was written instead."
+                .to_owned(),
+        );
+    }
+    lines.join("\n\n")
+}
+pub(crate) fn app_status_instrument_loaded(name: &str) -> String {
+    format!("Loaded {name} over the selected instrument.")
+}
+pub(crate) fn app_instrument_not_loaded(name: &str, why: &str) -> String {
+    format!("{name} was not loaded.\n\n{why}")
+}
 
 pub(crate) fn instruments_summary(patches: usize, notes: usize) -> String {
     let instruments = if patches == 1 {

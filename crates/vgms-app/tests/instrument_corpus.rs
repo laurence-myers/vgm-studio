@@ -12,8 +12,109 @@
 //! ```
 
 use vgms_app::corpus::{self, ChipIndex};
-use vgms_core::opl_patch::{ExtractOptions, extract_vgm};
+use vgms_core::opl_patch::rewrite;
+use vgms_core::opl_patch::{ExtractOptions, OpField, PatchField, PatchSet, extract_vgm};
 use vgms_core::vgm::ChipKind;
+
+/// What a rewrite must leave alone: the same notes, at the same times, on the
+/// same channels, at the same pitches.
+fn note_shape(set: &PatchSet) -> Vec<(u64, Option<u64>, usize, u16, u8)> {
+    set.notes
+        .iter()
+        .map(|note| {
+            (
+                note.start_samples,
+                note.end_samples,
+                note.channel.flat(),
+                note.pitch.fnum,
+                note.pitch.block,
+            )
+        })
+        .collect()
+}
+
+/// Where `restored` first departs from `original`, row by row, with the edited
+/// stream's row between them: what a failed round trip needs said about it.
+fn first_difference(
+    original: &vgms_core::VgmFile,
+    edited: &vgms_core::VgmFile,
+    restored: &vgms_core::VgmFile,
+) -> String {
+    let (a, b, c) = (
+        original.stream().unwrap(),
+        edited.stream().unwrap(),
+        restored.stream().unwrap(),
+    );
+    let Some(row) = (0..a.len().max(c.len())).find(|&row| a.raw_command(row) != c.raw_command(row))
+    else {
+        return "the rows agree; only the stream's tail differs".to_owned();
+    };
+    let mut text = format!("first difference at row {row}:\n");
+    for at in row.saturating_sub(3)..(row + 4).min(a.len()) {
+        text.push_str(&format!(
+            "  {at:>7}  original {:02X?}  edited {:02X?}  restored {:02X?}\n",
+            a.raw_command(at).unwrap_or(&[]),
+            b.raw_command(at).unwrap_or(&[]),
+            c.raw_command(at).unwrap_or(&[]),
+        ));
+    }
+    text
+}
+
+/// Edits the first instrument of `file` and edits it back, checking that the
+/// notes survive both and that the song returns. Returns whether the rewrite
+/// had to add writes (a driver that shares registers between instruments).
+fn edit_round_trip(file: &vgms_core::VgmFile, set: &PatchSet, path: &std::path::Path) -> bool {
+    let before = set.patches[0].patch;
+    // The voice's last operator is always a carrier; nudge its attack.
+    let field = PatchField::Op {
+        op: (before.kind.operator_count() - 1) as u8,
+        field: OpField::Attack,
+    };
+    let mut after = before;
+    after.set(
+        field,
+        if before.get(field) == 15 {
+            14
+        } else {
+            before.get(field) + 1
+        },
+    );
+
+    let (edited, forward) = rewrite::apply(file, set, &[(0, after)])
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let reread = extract_vgm(&edited, set.options).expect("still an OPL song");
+    assert_eq!(note_shape(&reread), note_shape(set), "{}", path.display());
+    assert_eq!(
+        edited.stream().unwrap().total_samples(),
+        file.stream().unwrap().total_samples(),
+        "{}",
+        path.display()
+    );
+
+    // Find the edited patch in the reread set: it need not be the first any
+    // more if the edit made it the same as another.
+    let first = reread.notes[set.patches[0].first_note].patch;
+    assert_eq!(reread.patches[first].patch.get(field), after.get(field));
+    let mut restore = reread.patches[first].patch;
+    restore.set(field, before.get(field));
+    let (restored, back) = rewrite::apply(&edited, &reread, &[(first, restore)])
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let added = forward.injected > 0 || back.injected > 0;
+    // Where nothing was added or clamped, and the edit did not fold two
+    // instruments into one, editing back is the original stream exactly.
+    // (`assert!`, not `assert_eq!`: a failure must not print two whole songs.)
+    let clamped = forward.clamped > 0 || back.clamped > 0;
+    if !added && !clamped && reread.patches.len() == set.patches.len() {
+        assert!(
+            restored.stream().unwrap().raw() == file.stream().unwrap().raw(),
+            "{}: editing back did not restore the stream ({forward:?}, {back:?})\n{}",
+            path.display(),
+            first_difference(file, &edited, &restored)
+        );
+    }
+    added
+}
 
 #[test]
 #[ignore = "needs VGMSTUDIO_VGMRIPS_CORPUS; run explicitly"]
@@ -35,6 +136,8 @@ fn every_opl_file_in_the_corpus_extracts() {
         let mut merged_total = 0usize;
         let mut with_families = 0usize;
         let mut with_mutations = 0usize;
+        let mut edited = 0usize;
+        let mut edits_that_added = 0usize;
         for relative in index.files(chip) {
             let path = root.join(relative);
             let Ok(bytes) = std::fs::read(&path) else {
@@ -80,6 +183,18 @@ fn every_opl_file_in_the_corpus_extracts() {
                 path.display()
             );
             merged_total += merged.patches.len();
+
+            // An edit that changes nothing changes nothing.
+            let (same, report) = rewrite::apply(&file, &set, &[])
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            assert_eq!(report, rewrite::RewriteReport::default());
+            assert!(same == file, "{}", path.display());
+
+            // A real edit and its undoing, on a strided sample.
+            if files.is_multiple_of(5) && !set.is_empty() {
+                edited += 1;
+                edits_that_added += usize::from(edit_round_trip(&file, &set, &path));
+            }
         }
         if files == 0 {
             println!("{:<8} no OPL-only corpus files", chip.name());
@@ -99,6 +214,9 @@ fn every_opl_file_in_the_corpus_extracts() {
         );
         println!(
             "         {with_families} files with a modulator-level family, {with_mutations} with a mid-note mutation"
+        );
+        println!(
+            "         {edited} files edited and restored; {edits_that_added} needed writes added (instruments sharing registers)"
         );
         println!("         the ten with the most patches:");
         for (patches, notes, path) in counts.iter().rev().take(10) {

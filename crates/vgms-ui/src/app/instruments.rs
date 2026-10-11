@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use vgms_core::opl_patch::{Audition, ExtractOptions, OplPatch, Pitch, audition_vgm};
+use vgms_core::opl_patch::{
+    Audition, ExtractOptions, OplPatch, PatchId, PatchSet, Pitch, audition_vgm,
+};
 
 use super::*;
 
@@ -20,11 +22,96 @@ impl VgmStudioApp {
             merge_modulator_level,
         };
         let name = self.editor.document_name().unwrap_or_default().to_owned();
+        // A DRO cannot store an edit; applying one turns it into a VGM, and the
+        // dialog says so up front.
+        let converts = self.editor.has_dro();
         match self.editor.instruments(options) {
-            Some(set) => self.dialogs.instruments = Some(InstrumentsDialog::new(set, &name)),
+            Some(set) => {
+                self.dialogs.instruments = Some(InstrumentsDialog::new(set, &name, converts));
+            }
             // The menu hides the item for anything else, so this is a stale
             // shortcut on a VGM for other chips.
             None => self.status = crate::strings::APP_STATUS_INSTRUMENTS_OPL_ONLY.to_owned(),
+        }
+    }
+
+    /// Applies the Instruments dialog's edits to the song, then reopens the
+    /// dialog on the song as it now is.
+    ///
+    /// Reopened rather than left: the dialog's notes are positions in the
+    /// stream that was just rewritten, and its "original" patches are no longer
+    /// what the song plays. The names and the selection are carried across, so
+    /// to the user it is the same dialog with the asterisks gone.
+    pub(super) fn on_apply_instruments(
+        &mut self,
+        set: &PatchSet,
+        edits: &[(PatchId, OplPatch)],
+        names: Vec<String>,
+        selected: usize,
+    ) {
+        // An audition holds the output; the song is about to need it back.
+        self.end_audition();
+        let outcome = match self.editor.apply_instrument_edits(set, edits) {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                self.alerts.push_back(Alert::error(message));
+                return;
+            }
+        };
+        let report = outcome.report;
+        if report.rewritten == 0 && report.injected == 0 {
+            self.status = crate::strings::APP_STATUS_INSTRUMENTS_UNCHANGED.to_owned();
+            return;
+        }
+        self.status = crate::strings::app_status_instruments_applied(
+            edits.len(),
+            report.notes,
+            report.rewritten,
+            report.injected,
+        );
+        if outcome.converted {
+            // The document is a different one now: whatever else was open on
+            // the DRO goes, as it does for Convert to VGM.
+            self.close_song_dialogs();
+            self.scroll_to = Some(table::ScrollTo::centered(0));
+        }
+        self.after_edit();
+        // The rewrite remaps the stored loop itself, but added writes shift the
+        // rows the loop is armed by.
+        self.push_loop_config();
+        if report.clamped > 0 || report.waveform_unavailable {
+            self.alerts.push_back(Alert::new(
+                crate::strings::APP_INSTRUMENTS_APPLIED_TITLE,
+                crate::strings::app_instruments_applied_caveats(
+                    report.clamped,
+                    report.waveform_unavailable,
+                ),
+            ));
+        }
+        self.on_open_instruments(set.options.merge_modulator_level);
+        if let Some(dialog) = self.dialogs.instruments.as_mut() {
+            dialog.carry_over(names, selected);
+        }
+    }
+
+    /// Loads a picked `.opli` file into the Instruments dialog's selected slot.
+    pub(super) fn replace_instrument_from(&mut self, file: &PickedFile) {
+        let Some(dialog) = self.dialogs.instruments.as_mut() else {
+            // The dialog closed while the picker was up; there is no slot left
+            // to load into.
+            return;
+        };
+        let loaded = vgms_core::opl_patch::wopl::read_opli(&file.bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|instrument| dialog.replace_selected(&instrument));
+        match loaded {
+            Ok(()) => {
+                self.status = crate::strings::app_status_instrument_loaded(&file.name);
+            }
+            Err(message) => self.alerts.push_back(Alert::new(
+                crate::strings::APP_ERR_OPEN_FILE_TITLE,
+                crate::strings::app_instrument_not_loaded(&file.name, &message),
+            )),
         }
     }
 

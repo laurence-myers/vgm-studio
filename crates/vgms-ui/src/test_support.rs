@@ -52,6 +52,10 @@ pub(crate) struct FileLog {
     /// Fed to `poll_picked_image`, front first (the pack's Add Screenshot).
     pub picked_images: VecDeque<Result<PickedFile, String>>,
     pub pick_image_calls: usize,
+    /// Fed to `poll_picked_instrument`, front first (the Instruments dialog's
+    /// Replace from File).
+    pub picked_instruments: VecDeque<Result<PickedFile, String>>,
+    pub pick_instrument_calls: usize,
     /// Fed to `poll_folder`, front first (pack mode).
     pub picked_folders: VecDeque<Result<PickedFolder, String>>,
     pub pick_folder_calls: usize,
@@ -94,6 +98,14 @@ impl FileService for FakeFileService {
 
     fn poll_picked_image(&mut self) -> Option<Result<PickedFile, String>> {
         self.0.borrow_mut().picked_images.pop_front()
+    }
+
+    fn pick_instrument(&mut self) {
+        self.0.borrow_mut().pick_instrument_calls += 1;
+    }
+
+    fn poll_picked_instrument(&mut self) -> Option<Result<PickedFile, String>> {
+        self.0.borrow_mut().picked_instruments.pop_front()
     }
 
     fn open_pack_archive(&mut self, name: String, bytes: Vec<u8>) {

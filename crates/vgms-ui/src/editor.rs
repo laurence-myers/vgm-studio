@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vgms_core::opl_patch::{ExtractOptions, PatchSet, extract_vgm};
+use vgms_core::opl_patch::rewrite::{self, RewriteReport};
+use vgms_core::opl_patch::{ExtractOptions, OplPatch, PatchId, PatchSet, extract_vgm};
 use vgms_core::undo::{
     DeleteCommands, DeleteInstructions, ReplaceStream, ReplaceVgm, UpdateHeader,
 };
@@ -152,6 +153,16 @@ pub enum OptimizeVgmOutcome {
     /// The pass shrank the file but it was kept because the render differed or
     /// could not be verified; carries a one-line reason.
     KeptOriginal(String),
+}
+
+/// What [`Editor::apply_instrument_edits`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstrumentEditOutcome {
+    /// What the rewrite changed. All zeroes when the edits changed nothing, in
+    /// which case the document was left alone.
+    pub report: RewriteReport,
+    /// Whether a DRO became a VGM to hold the result.
+    pub converted: bool,
 }
 
 /// What [`Editor::set_vgm_metadata`] had to do beyond storing the fields.
@@ -334,6 +345,59 @@ impl Editor {
         let set = Arc::new(set);
         self.instruments = Some((self.revision, options, Arc::clone(&set)));
         Some(set)
+    }
+
+    /// Rewrites the song so that each instrument named in `edits` plays as its
+    /// replacement, undoably ("Edit Instruments").
+    ///
+    /// `set` must be the one [`Self::instruments`] gave for the song as it now
+    /// stands; the rewrite refuses a stale one. An edit that changes nothing
+    /// leaves the document, and its undo history, alone.
+    ///
+    /// A DRO cannot hold the result: its edit runs over the same VGM projection
+    /// that plays it, and the document *becomes* that VGM -- as Convert to VGM
+    /// would make it, history wiped, except that it is left unsaved, since it
+    /// now differs from anything on disk.
+    ///
+    /// # Errors
+    /// If nothing is loaded, the document is not an OPL song, or the rewrite
+    /// refuses the edits (a stale set, a replacement of another kind of voice).
+    pub fn apply_instrument_edits(
+        &mut self,
+        set: &PatchSet,
+        edits: &[(PatchId, OplPatch)],
+    ) -> Result<InstrumentEditOutcome, String> {
+        if let Some(song) = self.dro.as_ref() {
+            let file = convert::dro_to_vgm(song).map_err(|e| e.to_string())?;
+            let (edited, report) = rewrite::apply(&file, set, edits).map_err(|e| e.to_string())?;
+            let changed = report.rewritten > 0 || report.injected > 0;
+            if changed {
+                self.load_vgm(edited, None);
+                self.saved_revision = None;
+            }
+            return Ok(InstrumentEditOutcome {
+                report,
+                converted: changed,
+            });
+        }
+        let file = self
+            .vgm
+            .as_mut()
+            .ok_or(crate::strings::EDITOR_NO_SONG_LOADED)?;
+        let (edited, report) = rewrite::apply(file, set, edits).map_err(|e| e.to_string())?;
+        if report.rewritten > 0 || report.injected > 0 {
+            self.vgm_undo
+                .execute(Box::new(ReplaceVgm::new("Edit Instruments", edited)), file);
+            // Added writes shift the rows after them, so a selection no longer
+            // means what it did; the loop is remapped inside the file itself.
+            self.selection.clear();
+            self.reset_markers();
+            self.bump_revision();
+        }
+        Ok(InstrumentEditOutcome {
+            report,
+            converted: false,
+        })
     }
 
     /// The timeline the waveform and the transport read from: the OPL song's
@@ -1796,6 +1860,84 @@ mod tests {
         assert!(editor.delete_selection());
         let after = editor.instruments(options).unwrap();
         assert!(!Arc::ptr_eq(&first, &after));
+    }
+
+    fn attack_edit(set: &PatchSet) -> (PatchId, OplPatch) {
+        use vgms_core::opl_patch::{OpField, PatchField};
+        let mut patch = set.patches[0].patch;
+        patch.set(
+            PatchField::Op {
+                op: 1,
+                field: OpField::Attack,
+            },
+            6,
+        );
+        (0, patch)
+    }
+
+    #[test]
+    fn an_instrument_edit_is_one_undoable_step() {
+        let (mut editor, _) = loaded_vgm(&crate::test_song::instruments_vgm());
+        let options = ExtractOptions::default();
+        let set = editor.instruments(options).unwrap();
+        let original = editor.vgm().unwrap().clone();
+        let edit = attack_edit(&set);
+
+        let outcome = editor.apply_instrument_edits(&set, &[edit]).unwrap();
+        assert!(!outcome.converted);
+        assert!(outcome.report.rewritten > 0);
+        assert_eq!(outcome.report.notes, 2);
+        assert!(editor.is_dirty());
+        assert_eq!(editor.undo_description(), Some("Edit Instruments"));
+        // The instruments are read afresh from the rewritten song.
+        let after = editor.instruments(options).unwrap();
+        assert_eq!(after.patches[0].patch, edit.1);
+        assert_eq!(after.notes.len(), set.notes.len());
+
+        assert_eq!(editor.undo(), Some("Edit Instruments".to_owned()));
+        assert_eq!(editor.vgm().unwrap(), &original);
+        assert_eq!(editor.instruments(options).unwrap().patches, set.patches);
+    }
+
+    #[test]
+    fn an_instrument_edit_that_changes_nothing_is_not_an_edit() {
+        let (mut editor, _) = loaded_vgm(&crate::test_song::instruments_vgm());
+        let set = editor.instruments(ExtractOptions::default()).unwrap();
+        let same = (0, set.patches[0].patch);
+        let before = editor.revision();
+        let outcome = editor.apply_instrument_edits(&set, &[same]).unwrap();
+        assert_eq!(outcome.report, RewriteReport::default());
+        assert_eq!(editor.revision(), before);
+        assert!(!editor.can_undo());
+        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn a_stale_instrument_set_is_refused() {
+        let (mut editor, _) = loaded_vgm(&crate::test_song::instruments_vgm());
+        let set = editor.instruments(ExtractOptions::default()).unwrap();
+        let edit = attack_edit(&set);
+        // The song changes under the set.
+        editor.selection.select_only(0);
+        assert!(editor.delete_selection());
+        assert!(editor.apply_instrument_edits(&set, &[edit]).is_err());
+    }
+
+    /// A DRO cannot store the result, so the document becomes the VGM it plays
+    /// as -- unsaved, and with nowhere to save to yet.
+    #[test]
+    fn an_instrument_edit_turns_a_dro_into_a_vgm() {
+        let (mut editor, _) = loaded(&tone_song());
+        let set = editor.instruments(ExtractOptions::default()).unwrap();
+        let edit = attack_edit(&set);
+        let outcome = editor.apply_instrument_edits(&set, &[edit]).unwrap();
+        assert!(outcome.converted);
+        assert!(editor.dro_song().is_none());
+        assert!(editor.vgm().is_some_and(VgmFile::is_opl));
+        assert_eq!(editor.path, None);
+        assert!(editor.is_dirty());
+        let after = editor.instruments(ExtractOptions::default()).unwrap();
+        assert_eq!(after.patches[0].patch, edit.1);
     }
 
     #[test]

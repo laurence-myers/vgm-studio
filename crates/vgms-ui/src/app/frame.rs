@@ -533,6 +533,14 @@ impl VgmStudioApp {
                 )),
             }
         }
+        if let Some(result) = self.files.poll_picked_instrument() {
+            match result {
+                Ok(file) => self.replace_instrument_from(&file),
+                Err(message) => self
+                    .alerts
+                    .push_back(Alert::new(crate::strings::APP_ERR_OPEN_FILE_TITLE, message)),
+            }
+        }
         if let Some(result) = self.files.poll_folder() {
             match result {
                 Ok(folder) => self.open_folder(folder),

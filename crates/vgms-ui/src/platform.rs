@@ -141,6 +141,20 @@ pub trait FileService {
         None
     }
 
+    /// Opens a picker for an instrument file (`.opli`) to load into the
+    /// Instruments dialog's selected slot.
+    ///
+    /// On a channel of its own, like [`Self::pick_image`]: a picked instrument
+    /// must never be mistaken for a song to open. Required rather than
+    /// defaulted, because every platform can pick a file, and a service that
+    /// forgot would answer the button with nothing.
+    fn pick_instrument(&mut self);
+
+    /// The file from the most recent [`Self::pick_instrument`], or an error to
+    /// show. `None` while nothing has arrived (including after a dismissed
+    /// picker).
+    fn poll_picked_instrument(&mut self) -> Option<Result<PickedFile, String>>;
+
     /// Removes `path` from disk (a pack `Delete` mutation).
     ///
     /// Only ever issued by the pack file-op executor, whose transaction carries
