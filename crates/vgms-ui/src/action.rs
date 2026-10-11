@@ -124,6 +124,12 @@ pub enum FileAction {
     /// Quit past the unsaved-changes prompt (sets the quitting flag, closes).
     ConfirmExit,
     Exit,
+    /// Save an instrument or a bank the Instruments dialog has serialised,
+    /// asking where. The dialog does the encoding, so this carries bytes.
+    ExportInstruments {
+        suggested_name: String,
+        bytes: Vec<u8>,
+    },
     /// Open the file picker for a song.
     Open,
     /// Open the Render to WAV options dialog.

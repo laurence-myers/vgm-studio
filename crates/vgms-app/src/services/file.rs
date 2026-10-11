@@ -376,6 +376,9 @@ fn save_filters(suggested_name: &str) -> &'static [(&'static str, &'static [&'st
         Some("txt") => &[("Text file (*.txt)", &["txt"])],
         Some("m3u") => &[("Playlist (*.m3u)", &["m3u"])],
         Some("wav") => &[("WAV audio (*.wav)", &["wav"])],
+        // The Instruments dialog's exports, in libADLMIDI's two formats.
+        Some("opli") => &[("OPL3 instrument (*.opli)", &["opli"])],
+        Some("wopl") => &[("OPL3 bank (*.wopl)", &["wopl"])],
         // A song is offered only its own format, so Save As cannot pick an
         // extension the already-serialised bytes don't match.
         Some("dro") => &[("DRO files (*.dro)", &["dro"])],
@@ -629,6 +632,9 @@ mod tests {
         assert_eq!(save_filters("Game.zip")[0].1.to_vec(), ["zip"]);
         // A rendered WAV is not a song, and must not be offered song filters.
         assert_eq!(save_filters("song.dro.wav")[0].1.to_vec(), ["wav"]);
+        // Nor is an exported instrument or bank.
+        assert_eq!(save_filters("Ins 001.opli")[0].1.to_vec(), ["opli"]);
+        assert_eq!(save_filters("song.wopl")[0].1.to_vec(), ["wopl"]);
     }
 
     /// The Save As format guard must not fire on a rendered WAV: `.wav` is not a

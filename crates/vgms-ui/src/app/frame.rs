@@ -920,7 +920,7 @@ impl VgmStudioApp {
                     self.status = crate::strings::app_status_screenshot_added(&name);
                 }
                 SavePurpose::PackOp => self.advance_pack_run(),
-                SavePurpose::ExportZip => {
+                SavePurpose::ExportZip | SavePurpose::InstrumentExport => {
                     let shown = path
                         .as_ref()
                         .map_or_else(|| name.clone(), |p| p.display().to_string());
@@ -960,7 +960,7 @@ impl VgmStudioApp {
                 }
                 // The build's status is still on the bar, reading as a finished
                 // export -- gzipped tracks and all. Say what actually happened.
-                SavePurpose::ExportZip => {
+                SavePurpose::ExportZip | SavePurpose::InstrumentExport => {
                     self.status = crate::strings::APP_STATUS_EXPORT_CANCELLED.to_owned();
                 }
                 // Split files save in place, so there is no picker to cancel --

@@ -78,7 +78,14 @@ fn help_lists_every_subcommand() {
     let output = run(&["help"]);
     assert!(output.status.success(), "`vgmstudio help` failed");
     let text = stdout_of(&output);
-    for subcommand in ["play", "render", "split", "optimize", "retrowave-probe"] {
+    for subcommand in [
+        "play",
+        "render",
+        "split",
+        "optimize",
+        "instruments",
+        "retrowave-probe",
+    ] {
         assert!(
             text.contains(subcommand),
             "`help` omits {subcommand}:\n{text}"
@@ -148,6 +155,62 @@ fn render_appends_a_wav_next_to_the_input() {
     let wav = dir.join("small.dro.wav");
     assert!(wav.is_file(), "{:?}", file_names(&dir));
     assert!(std::fs::read(&wav).unwrap().starts_with(b"RIFF"));
+}
+
+#[test]
+fn instruments_lists_what_a_song_plays() {
+    let dir = temp_dir("instruments-list");
+    let input = dir.join("small.dro");
+    std::fs::write(&input, small_song_bytes()).unwrap();
+
+    let output = run(&["instruments", input.to_str().unwrap()]);
+    assert!(output.status.success(), "instruments failed: {output:?}");
+    let text = stdout_of(&output);
+    // Both channels play the same patch: one instrument, two notes.
+    assert!(text.contains("1 instrument(s) in 2 note(s)"), "{text}");
+    assert!(text.contains("Ins 001"), "{text}");
+    assert!(text.contains("2-op"), "{text}");
+    // Listing writes nothing.
+    assert_eq!(file_names(&dir), ["small.dro"]);
+}
+
+#[test]
+fn instruments_exports_a_bank_or_a_file_per_instrument() {
+    let dir = temp_dir("instruments-export");
+    let input = dir.join("small.dro");
+    std::fs::write(&input, small_song_bytes()).unwrap();
+    let out = dir.join("patches");
+
+    let output = run(&[
+        "instruments",
+        input.to_str().unwrap(),
+        "--export",
+        out.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "export failed: {output:?}");
+    assert_eq!(file_names(&out), ["small.wopl"]);
+    let bank = std::fs::read(out.join("small.wopl")).unwrap();
+    assert!(bank.starts_with(b"WOPL3-BANK\0"));
+    // Exporting alone does not print the table.
+    assert!(!stdout_of(&output).contains("Ins 001"));
+
+    let output = run(&[
+        "instruments",
+        input.to_str().unwrap(),
+        "--export",
+        out.to_str().unwrap(),
+        "--format",
+        "opli",
+        "--list",
+    ]);
+    assert!(output.status.success(), "export failed: {output:?}");
+    assert_eq!(file_names(&out), ["small - Ins 001.opli", "small.wopl"]);
+    let instrument = std::fs::read(out.join("small - Ins 001.opli")).unwrap();
+    assert!(instrument.starts_with(b"WOPL3-INST\0"));
+    assert!(
+        stdout_of(&output).contains("Ins 001"),
+        "--list adds the table"
+    );
 }
 
 #[test]

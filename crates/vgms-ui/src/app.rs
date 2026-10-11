@@ -133,6 +133,8 @@ enum SavePurpose {
     Song,
     /// A WAV rendered by File > Render to WAV.
     WavExport,
+    /// An instrument (`.opli`) or bank (`.wopl`) from the Instruments dialog.
+    InstrumentExport,
     /// One of the per-channel files from File > Split Channels.
     SplitFile,
     /// A pack project's description or playlist.

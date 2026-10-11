@@ -19,8 +19,9 @@ impl VgmStudioApp {
         let options = ExtractOptions {
             merge_modulator_level,
         };
+        let name = self.editor.document_name().unwrap_or_default().to_owned();
         match self.editor.instruments(options) {
-            Some(set) => self.dialogs.instruments = Some(InstrumentsDialog::new(set)),
+            Some(set) => self.dialogs.instruments = Some(InstrumentsDialog::new(set, &name)),
             // The menu hides the item for anything else, so this is a stale
             // shortcut on a VGM for other chips.
             None => self.status = crate::strings::APP_STATUS_INSTRUMENTS_OPL_ONLY.to_owned(),

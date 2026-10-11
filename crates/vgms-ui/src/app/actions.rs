@@ -312,6 +312,16 @@ impl VgmStudioApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             FileAction::Exit => self.on_exit_requested(ctx),
+            FileAction::ExportInstruments {
+                suggested_name,
+                bytes,
+            } => {
+                self.pending_saves.push_back(SavePurpose::InstrumentExport);
+                self.files.save(SaveRequest::Dialog {
+                    suggested_name,
+                    bytes,
+                });
+            }
             FileAction::Open => self.files.pick_open(),
             FileAction::OpenRenderWav => self.on_open_render_wav(),
             FileAction::OpenSplit => self.on_open_split(),

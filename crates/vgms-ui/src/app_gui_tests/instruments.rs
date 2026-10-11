@@ -190,6 +190,74 @@ fn closing_the_dialog_stops_an_audition() {
     assert!(!handles.audio.borrow().playing);
 }
 
+/// Export hands the serialised instrument to the Save As dialog, and its
+/// outcome reaches the status bar -- not the song's own save path.
+#[test]
+fn exporting_an_instrument_asks_where_and_reports_it() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+
+    harness.get_by_label("Export...").click();
+    harness.run();
+    // The outcome is scripted only once the save has been asked for: the fake
+    // hands a queued outcome to the very next poll, request or no request.
+    handles
+        .files
+        .borrow_mut()
+        .save_outcomes
+        .push_back(SaveOutcome::Saved {
+            name: "Ins 001.opli".to_owned(),
+            path: Some(PathBuf::from("C:/patches/Ins 001.opli")),
+        });
+    harness.run();
+    {
+        let files = handles.files.borrow();
+        let [
+            SaveRequest::Dialog {
+                suggested_name,
+                bytes,
+            },
+        ] = &files.save_requests[..]
+        else {
+            panic!("expected one Save As, got {:?}", files.save_requests)
+        };
+        assert_eq!(suggested_name, "Ins 001.opli");
+        let instrument = vgms_core::opl_patch::wopl::read_opli(bytes).unwrap();
+        assert_eq!(instrument.patch().unwrap().kind, PatchKind::TwoOp);
+    }
+    assert_eq!(harness.state().status, "Exported C:/patches/Ins 001.opli.");
+    assert!(
+        harness.state().dialogs.instruments.is_some(),
+        "exporting one instrument leaves the dialog up for the next"
+    );
+    assert!(
+        !harness.state().editor.is_dirty(),
+        "an export is not an edit to the song"
+    );
+
+    assert_eq!(
+        harness.state().editor.path,
+        Some(PathBuf::from("C:/songs/instruments.vgm")),
+        "and must not become where the song saves to"
+    );
+
+    // The whole bank, and a dismissed picker this time.
+    harness.get_by_label("Export All...").click();
+    harness.run();
+    handles
+        .files
+        .borrow_mut()
+        .save_outcomes
+        .push_back(SaveOutcome::Cancelled);
+    harness.run();
+    let files = handles.files.borrow();
+    let SaveRequest::Dialog { suggested_name, .. } = &files.save_requests[1] else {
+        panic!("expected a second Save As")
+    };
+    assert_eq!(suggested_name, "instruments.wopl");
+    assert_eq!(harness.state().status, "Export cancelled.");
+}
+
 #[test]
 fn snapshot_instruments_dialog() {
     let (mut harness, _handles) = build_sized(

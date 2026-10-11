@@ -15,11 +15,12 @@ use std::sync::Arc;
 
 use egui_extras::{Column, TableBuilder};
 use vgms_core::OplType;
+use vgms_core::opl_patch::wopl::{self, WoplInstrument};
 use vgms_core::opl_patch::{
     OpField, OplPatch, PatchEntry, PatchField, PatchKind, PatchSet, WAVEFORM_NAMES,
 };
 
-use crate::action::{Action, EditAction, PlaybackAction};
+use crate::action::{Action, EditAction, FileAction, PlaybackAction};
 use crate::theme::{Palette, bevel};
 
 /// How tall the instrument table may grow before it scrolls.
@@ -36,15 +37,18 @@ pub struct InstrumentsDialog {
     /// Each instrument's working copy; starts as the extracted patch.
     patches: Vec<OplPatch>,
     selected: usize,
+    /// The song's file name, which an exported bank is named after.
+    song_name: String,
 }
 
 impl InstrumentsDialog {
     #[must_use]
-    pub fn new(set: Arc<PatchSet>) -> Self {
+    pub fn new(set: Arc<PatchSet>, song_name: &str) -> Self {
         Self {
             names: set.patches.iter().map(|entry| entry.name.clone()).collect(),
             patches: set.patches.iter().map(|entry| entry.patch).collect(),
             selected: 0,
+            song_name: song_name.to_owned(),
             set,
         }
     }
@@ -105,6 +109,35 @@ impl InstrumentsDialog {
         }));
     }
 
+    /// Saves the selected instrument's working copy as an OPLI file.
+    fn on_export_selected(&self, actions: &mut Vec<Action>) {
+        let (Some(patch), Some(name)) = (
+            self.patches.get(self.selected),
+            self.names.get(self.selected),
+        ) else {
+            return;
+        };
+        let instrument = WoplInstrument::from_patch(name, patch);
+        actions.push(Action::File(FileAction::ExportInstruments {
+            suggested_name: format!("{}.opli", file_stem(name, "instrument")),
+            bytes: wopl::write_opli(&instrument),
+        }));
+    }
+
+    /// Saves every instrument, as edited and named, as one WOPL bank.
+    fn on_export_all(&self, actions: &mut Vec<Action>) {
+        let bank = wopl::bank_from_set(&self.set, &self.names, &self.patches);
+        // `song.vgm` exports as `song.wopl`.
+        let stem = self
+            .song_name
+            .rsplit_once('.')
+            .map_or(self.song_name.as_str(), |(stem, _)| stem);
+        actions.push(Action::File(FileAction::ExportInstruments {
+            suggested_name: format!("{}.wopl", file_stem(stem, "instruments")),
+            bytes: wopl::write_wopl(&bank),
+        }));
+    }
+
     /// Draws the modal. Returns `false` once closed.
     pub fn show(
         &mut self,
@@ -121,6 +154,8 @@ impl InstrumentsDialog {
         let close = std::cell::Cell::new(false);
         let audition = std::cell::Cell::new(false);
         let reset = std::cell::Cell::new(false);
+        let export_selected = std::cell::Cell::new(false);
+        let export_all = std::cell::Cell::new(false);
         let open = super::dialog_modal_sized(
             ctx,
             "instruments-modal",
@@ -159,10 +194,26 @@ impl InstrumentsDialog {
                             audition.set(true);
                         }
                         button.on_hover_text(crate::strings::INSTRUMENTS_AUDITION_HOVER);
+                        let button = bevel::button(ui, palette, "Export All...");
+                        if button.clicked() {
+                            export_all.set(true);
+                        }
+                        button.on_hover_text(crate::strings::INSTRUMENTS_EXPORT_ALL_HOVER);
+                        let button = bevel::button(ui, palette, "Export...");
+                        if button.clicked() {
+                            export_selected.set(true);
+                        }
+                        button.on_hover_text(crate::strings::INSTRUMENTS_EXPORT_HOVER);
                     });
                 });
             },
         );
+        if export_selected.get() {
+            self.on_export_selected(actions);
+        }
+        if export_all.get() {
+            self.on_export_all(actions);
+        }
         if reset.get()
             && let Some(entry) = self.set.patches.get(self.selected)
         {
@@ -388,6 +439,27 @@ impl InstrumentsDialog {
     }
 }
 
+/// `name` made safe to offer as a file name: the characters no filesystem here
+/// takes are replaced, and a name with nothing left falls back to `fallback`.
+fn file_stem(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.');
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
 /// One monospace table cell.
 fn cell(row: &mut egui_extras::TableRow<'_, '_>, color: egui::Color32, text: &str) {
     row.col(|ui| {
@@ -553,7 +625,7 @@ mod tests {
     #[test]
     fn the_dialog_starts_on_the_extracted_patches() {
         let set = fixture_set();
-        let dialog = InstrumentsDialog::new(Arc::clone(&set));
+        let dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
         assert_eq!(dialog.patch_count(), 3);
         for (index, entry) in set.patches.iter().enumerate() {
             assert_eq!(dialog.patch(index), Some(&entry.patch));
@@ -565,7 +637,7 @@ mod tests {
     #[test]
     fn auditioning_plays_the_working_copy_at_the_reference_pitch() {
         let set = fixture_set();
-        let mut dialog = InstrumentsDialog::new(Arc::clone(&set));
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
         let waveform = PatchField::Op {
             op: 1,
             field: OpField::Waveform,
@@ -582,6 +654,75 @@ mod tests {
         assert_eq!(patch.get(waveform), 3, "the edit is what is heard");
         assert_eq!(pitch.fnum, 0x198);
         assert_eq!(pitch.block, 4);
+    }
+
+    #[test]
+    fn exporting_the_selection_saves_the_working_copy_as_an_opli() {
+        let set = fixture_set();
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
+        dialog.select(1);
+        dialog.names[1] = "Warm: Pad?".to_owned();
+        dialog.set_field(PatchField::Feedback, 5);
+
+        let mut actions = Vec::new();
+        dialog.on_export_selected(&mut actions);
+        let [
+            Action::File(FileAction::ExportInstruments {
+                suggested_name,
+                bytes,
+            }),
+        ] = &actions[..]
+        else {
+            panic!("expected an export, got {actions:?}")
+        };
+        // The characters a file name cannot hold are replaced; the instrument
+        // keeps its real name inside the file.
+        assert_eq!(suggested_name, "Warm_ Pad_.opli");
+        let instrument = wopl::read_opli(bytes).unwrap();
+        assert_eq!(instrument.name, "Warm: Pad?");
+        let patch = instrument.patch().unwrap();
+        assert_eq!(patch.kind, PatchKind::FourOp);
+        assert_eq!(patch.feedback(), 5, "the edit is what is exported");
+    }
+
+    #[test]
+    fn exporting_everything_saves_one_bank_named_after_the_song() {
+        let set = fixture_set();
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "instruments.vgm");
+        dialog.names[0] = "Lead".to_owned();
+
+        let mut actions = Vec::new();
+        dialog.on_export_all(&mut actions);
+        let [
+            Action::File(FileAction::ExportInstruments {
+                suggested_name,
+                bytes,
+            }),
+        ] = &actions[..]
+        else {
+            panic!("expected an export, got {actions:?}")
+        };
+        assert_eq!(suggested_name, "instruments.wopl");
+        let bank = wopl::read_wopl(bytes).unwrap();
+        // The lead and the pad are melodic; the snare is a rhythm-mode drum.
+        assert_eq!(bank.melodic[0].instruments[0].name, "Lead");
+        assert_eq!(
+            bank.melodic[0].instruments[1].patch().map(|p| p.kind),
+            Some(PatchKind::FourOp)
+        );
+        assert!(bank.melodic[0].instruments[2].patch().is_none());
+        assert_eq!(
+            bank.percussion[0].instruments[38].patch(),
+            Some(set.patches[2].patch)
+        );
+    }
+
+    #[test]
+    fn a_file_stem_drops_what_a_file_name_cannot_hold() {
+        assert_eq!(file_stem("Ins 001", "x"), "Ins 001");
+        assert_eq!(file_stem("a/b\\c:d", "x"), "a_b_c_d");
+        assert_eq!(file_stem("  ...  ", "fallback"), "fallback");
+        assert_eq!(file_stem("", "fallback"), "fallback");
     }
 
     #[test]

@@ -26,11 +26,13 @@
 //! | [`patch`] | the patch itself, its fields, and its identity |
 //! | [`extract`] | the key-on-edge walker that yields a [`PatchSet`] |
 //! | [`audition`] | a one-note VGM for hearing a patch on its own |
+//! | [`wopl`] | the libADLMIDI instrument (`.opli`) and bank (`.wopl`) files |
 
 pub mod audition;
 pub mod extract;
 pub mod patch;
 pub mod slots;
+pub mod wopl;
 
 pub use audition::{Audition, audition_vgm};
 pub use extract::{

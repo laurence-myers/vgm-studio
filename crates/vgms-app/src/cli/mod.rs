@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+pub mod instruments;
 pub mod optimize;
 pub mod play;
 pub mod render;
@@ -58,6 +59,9 @@ pub enum Command {
     Split(split::Args),
     /// Optimize a VGM: strip redundant writes and merge the delays left behind.
     Optimize(optimize::Args),
+    /// List the instruments an OPL2/OPL3 song plays, and export them as
+    /// libADLMIDI patches (.wopl, .opli).
+    Instruments(instruments::Args),
     /// Batch-apply a volume boost (the header Volume Modifier) to VGM files.
     Volume(volume::Args),
     /// Level a folder of VGMs as one album: measure every track, then set each
@@ -98,6 +102,7 @@ pub fn run(command: Command) -> Result<()> {
         Command::Render(args) => render::run(&args),
         Command::Split(args) => split::run(&args),
         Command::Optimize(args) => optimize::run(&args),
+        Command::Instruments(args) => instruments::run(&args),
         Command::Volume(args) => volume::run(&args),
         Command::ReplayGain(args) => replaygain::run(&args),
         Command::RetrowaveProbe(args) => retrowave::run(&args),
@@ -163,6 +168,39 @@ mod tests {
             panic!("expected an optimize command");
         };
         assert_eq!(args.output, Some(PathBuf::from("b.vgz")));
+        // instruments lists by default, and exports a bank unless told a format.
+        let Some(Command::Instruments(args)) =
+            Cli::try_parse_from(["vgmstudio", "instruments", "a.vgm"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected an instruments command");
+        };
+        assert_eq!(args.export, None);
+        assert!(!args.merge_modulator_level);
+        let Some(Command::Instruments(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "instruments",
+            "a.dro",
+            "--export",
+            "out",
+            "--format",
+            "opli",
+            "--list",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected an instruments command");
+        };
+        assert_eq!(args.export, Some(PathBuf::from("out")));
+        assert_eq!(args.format, instruments::Format::Opli);
+        assert!(args.list);
+        // A format with nowhere to export to is a mistake.
+        assert!(
+            Cli::try_parse_from(["vgmstudio", "instruments", "a.vgm", "--format", "opli"]).is_err(),
+            "--format needs --export"
+        );
         // The volume subcommand takes many files and a boost.
         let Some(Command::Volume(args)) =
             Cli::try_parse_from(["vgmstudio", "volume", "--boost", "2", "a.vgm", "b.vgz"])

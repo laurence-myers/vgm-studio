@@ -821,6 +821,10 @@ pub(crate) const INSTRUMENTS_CONNECTION_HOVER: &str =
 pub(crate) const INSTRUMENTS_AUDITION_HOVER: &str =
     "Play this instrument once, as edited, at the pitch the song first played it loudest.";
 pub(crate) const INSTRUMENTS_RESET_HOVER: &str = "Put this instrument back as the song has it.";
+pub(crate) const INSTRUMENTS_EXPORT_HOVER: &str = "Save this instrument, as edited, as an OPLI file \
+     (ADLplug, discoDSP OPL, OPL3 Bank Editor).";
+pub(crate) const INSTRUMENTS_EXPORT_ALL_HOVER: &str = "Save every instrument, as edited, as one WOPL bank: melodic instruments in order of \
+     first appearance, rhythm-mode drums at their General MIDI keys.";
 pub(crate) const APP_STATUS_INSTRUMENTS_OPL_ONLY: &str =
     "Instruments are read from OPL2 and OPL3 songs only.";
 
