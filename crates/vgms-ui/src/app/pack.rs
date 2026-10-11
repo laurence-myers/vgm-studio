@@ -826,6 +826,7 @@ impl VgmStudioApp {
     /// [`Self::handle_pack_peaks`] through `poll_services` and fill the Peak column.
     pub(super) fn scan_pack_volumes(&mut self) {
         let sample_rate = self.config.audio.frequency;
+        let method = self.peak_method();
         let Some(pack) = self.pack.as_ref() else {
             return;
         };
@@ -848,6 +849,7 @@ impl VgmStudioApp {
             TaskRequest::PackVolumeScan {
                 tracks,
                 sample_rate,
+                method,
             },
             None,
         );

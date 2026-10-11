@@ -56,7 +56,9 @@ pub use opl_adapter::OplCoreAdapter;
 pub use opl_chip_mix::{
     opl_chip_muting, opl_chip_panning, opl_muting_from_chip, opl_projection_kind,
 };
-pub use peak::{Peak, measure_vgm_peak, measure_vgm_peak_cancellable};
+pub use peak::{
+    HEADROOM_DB, Peak, PeakMethod, PeakResampling, measure_vgm_peak, measure_vgm_peak_cancellable,
+};
 pub use registry::{
     CoreChoices, CoreInfo, CoreMaker, CoreRegistry, CoreTier, LEVEL_UNITY, gate_without_forwarding,
     install, opl_hardware_core, registry, with_render_choices,

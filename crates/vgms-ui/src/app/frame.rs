@@ -807,6 +807,7 @@ impl VgmStudioApp {
             TaskRequest::VolumeScan {
                 source,
                 sample_rate: self.config.audio.frequency,
+                method: self.peak_method(),
             },
             None,
         );
@@ -826,8 +827,9 @@ impl VgmStudioApp {
                     self.status = crate::strings::APP_STATUS_SONG_SILENT.to_owned();
                     return;
                 }
-                // The modifier-ladder volume that lifts the peak to full scale.
-                let volume = vgms_core::matched_volume(peak.max_level);
+                // The modifier-ladder volume that lifts the peak to full scale,
+                // less whatever headroom the measurement asked for.
+                let volume = vgms_core::matched_volume(peak.gain_level());
                 self.set_boost(volume, true);
                 let dbfs = vgms_core::peak_dbfs(peak.max_level);
                 self.status = crate::strings::app_status_matched_volume(dbfs, volume);
@@ -837,7 +839,7 @@ impl VgmStudioApp {
                 // result is simply dropped.
                 if let Some(dialog) = self.dialogs.vgm_metadata.as_mut() {
                     dialog.apply_measured_peak(peak);
-                    let modifier = vgms_core::suggest_volume_modifier(peak.max_level, None);
+                    let modifier = vgms_core::suggest_volume_modifier(peak.gain_level(), None);
                     let dbfs = vgms_core::peak_dbfs(peak.max_level);
                     self.status = crate::strings::app_status_measured_modifier(dbfs, modifier);
                 }

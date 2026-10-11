@@ -568,7 +568,9 @@ impl PackState {
     #[must_use]
     pub fn suggested_modifier_plan(&self) -> ModifierPlan {
         let mut plan = ModifierPlan::default();
-        let Some(album_peak) = self.peaks.values().map(|peak| peak.max_level).max() else {
+        // Gains come from each peak's gain level -- the measured peak plus the
+        // headroom its measurement asked for.
+        let Some(album_peak) = self.peaks.values().map(Peak::gain_level).max() else {
             return plan;
         };
         let album = self.album_normalize.then_some(album_peak);
@@ -585,7 +587,7 @@ impl PackState {
             let Some(current) = track.volume_modifier() else {
                 continue;
             };
-            let new_modifier = vgms_core::suggest_volume_modifier(peak.max_level, album);
+            let new_modifier = vgms_core::suggest_volume_modifier(peak.gain_level(), album);
             if new_modifier == current {
                 continue; // nothing changed for this track
             }
@@ -1431,6 +1433,7 @@ mod tests {
         Peak {
             max_level,
             clipped: false,
+            headroom_db: 0.0,
         }
     }
 

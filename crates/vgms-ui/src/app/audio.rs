@@ -23,6 +23,15 @@ impl VgmStudioApp {
             .unwrap_or_default()
     }
 
+    /// How a peak measurement is made right now: the configured choice,
+    /// resolved against the playback mode (which "same as playback" follows).
+    /// An unknown spelling falls back to the default, as above.
+    pub(super) fn peak_method(&self) -> vgms_synth::PeakMethod {
+        vgms_synth::PeakResampling::from_slug(&self.config.audio.peak_resampling)
+            .unwrap_or_default()
+            .method(self.resample_mode())
+    }
+
     pub(super) fn audio_source(&self) -> Option<vgms_synth::AudioSource> {
         // `AudioSource` is `DocSource`; the OPL-first doc source is exactly what
         // this built by hand, now without cloning the file.

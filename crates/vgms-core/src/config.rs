@@ -95,6 +95,15 @@ pub struct AudioConfig {
     /// this build does not know falls back to the default at the point of
     /// use.
     pub resampling: String,
+    /// How a peak-volume measurement (Match, Measure, Scan Volumes,
+    /// `vgmstudio replaygain`) renders the song: `linear`, `linear-headroom`
+    /// (linear, with 2 dB held back from the gain it suggests -- the default),
+    /// `sinc`, or `playback` (whatever [`Self::resampling`] says).
+    ///
+    /// A slug rather than an enum for [`Self::resampling`]'s reason:
+    /// `vgms-synth` owns the list, and an unknown value falls back to the
+    /// default at the point of use.
+    pub peak_resampling: String,
     /// The serial port of the RetroWave board, such as `COM3`. `None` picks the
     /// first port that looks like one.
     pub retrowave_port: Option<String>,
@@ -205,6 +214,7 @@ impl Default for AudioConfig {
             frequency: 48_000,
             cores: BTreeMap::new(),
             resampling: "sinc".to_owned(),
+            peak_resampling: "linear-headroom".to_owned(),
             retrowave_port: None,
             machine_speed: None,
         }
@@ -619,6 +629,15 @@ impl AppConfig {
                 value
             };
         }
+        if let Some(value) = lookup(&ini, "audio", "peak_resampling") {
+            // As `resampling`: normalised, not validated.
+            let value = value.trim().to_ascii_lowercase();
+            self.audio.peak_resampling = if value.is_empty() {
+                AudioConfig::default().peak_resampling
+            } else {
+                value
+            };
+        }
         // `output_backend` is the OPL row's core choice under a legacy name.
         // Read it so an existing vgmstudio.ini keeps its hardware setting; it is
         // not written back, so the file converges on the new spelling. Applied
@@ -717,6 +736,13 @@ impl AppConfig {
              # clean, the default) or \"linear\" (aliased and crunchy, the way\n\
              # VGMPlay and most classic players sound).\n\
              resampling={resampling}\n\
+             # How a peak-volume measurement renders the song (Match, Measure,\n\
+             # Scan Volumes, and the replaygain command): \"linear\",\n\
+             # \"linear-headroom\" (linear, then 2 dB held back from the\n\
+             # suggested gain, since a sinc render can peak that much higher --\n\
+             # the default), \"sinc\", or \"playback\" (whatever resampling is\n\
+             # set to above).\n\
+             peak_resampling={peak_resampling}\n\
              # Serial port of the RetroWave board, e.g. COM3 or /dev/ttyACM0.\n\
              # Leave empty to use the first one detected.\n\
              retrowave_port={retrowave_port}\n\
@@ -765,6 +791,7 @@ impl AppConfig {
                 .map(|(slot, core)| format!("core.{slot}={core}\n"))
                 .collect::<String>(),
             resampling = self.audio.resampling,
+            peak_resampling = self.audio.peak_resampling,
             retrowave_port = self.audio.retrowave_port.as_deref().unwrap_or_default(),
             machine_speed = self
                 .audio
@@ -1184,6 +1211,7 @@ mod tests {
                 ]),
                 // Not the default, so the round trip is proven to carry it.
                 resampling: "linear".to_owned(),
+                peak_resampling: "sinc".to_owned(),
                 retrowave_port: Some("COM7".to_owned()),
                 machine_speed: Some(1.25),
             },

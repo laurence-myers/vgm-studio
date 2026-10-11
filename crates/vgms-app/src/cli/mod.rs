@@ -228,6 +228,24 @@ mod tests {
         };
         assert_eq!(args.old_versions, volume::OldVersions::Skip);
         assert!(args.dry_run);
+        // With no flag the measurement follows the shared setting.
+        assert_eq!(args.peak_resampling, None);
+        let Some(Command::ReplayGain(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "replaygain",
+            "--peak-resampling",
+            "linear-headroom",
+            "pack",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected a replaygain command");
+        };
+        assert_eq!(
+            args.peak_resampling,
+            Some(replaygain::PeakResamplingArg::LinearHeadroom)
+        );
         assert!(matches!(
             Cli::try_parse_from(["vgmstudio", "retrowave-probe"])
                 .unwrap()

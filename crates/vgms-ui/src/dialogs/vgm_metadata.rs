@@ -182,12 +182,14 @@ impl VgmMetadataDialog {
         self.measured = Some(peak);
     }
 
-    /// Fills the modifier byte with the one that lifts `peak` to full scale,
-    /// without touching the stored measurement. Shared by the "Measure" scan
-    /// (which then stores the peak) and the "From measured" button (which reuses
-    /// the peak already stored).
+    /// Fills the modifier byte with the one that lifts `peak` to full scale
+    /// (less the headroom its measurement asked for), without touching the
+    /// stored measurement. Shared by the "Measure" scan (which then stores the
+    /// peak) and the "From measured" button (which reuses the peak already
+    /// stored).
     fn set_modifier_from_peak(&mut self, peak: vgms_synth::Peak) {
-        self.volume_modifier = vgms_core::suggest_volume_modifier(peak.max_level, None).to_string();
+        self.volume_modifier =
+            vgms_core::suggest_volume_modifier(peak.gain_level(), None).to_string();
     }
 
     /// Floors a typed linear multiplier onto the modifier ladder and writes the
@@ -202,7 +204,8 @@ impl VgmMetadataDialog {
 
     /// The "= N.NNx" gloss beside the volume-modifier field: what factor the
     /// typed byte asks players for, plus the measured peak's dBFS (and a clipping
-    /// note) once a measurement has landed. `(invalid)` if the byte does not parse.
+    /// note, and the headroom the suggestion kept back) once a measurement has
+    /// landed. `(invalid)` if the byte does not parse.
     fn volume_modifier_readout(&self) -> String {
         let Ok(byte) = self.volume_modifier.trim().parse::<u8>() else {
             return "(invalid)".to_owned();
@@ -214,6 +217,9 @@ impl VgmMetadataDialog {
             text.push_str(&format!("  (peak {dbfs:.1} dBFS"));
             if peak.clipped {
                 text.push_str(", clipping");
+            }
+            if peak.headroom_db > 0.0 {
+                text.push_str(&format!(", {} dB headroom", peak.headroom_db));
             }
             text.push(')');
         }
@@ -610,6 +616,7 @@ mod tests {
         dialog.apply_measured_peak(vgms_synth::Peak {
             max_level: 0x4000,
             clipped: false,
+            headroom_db: 0.0,
         });
         assert_eq!(dialog.volume_modifier, "32");
         // Saving carries the freshly measured byte through.
@@ -622,6 +629,24 @@ mod tests {
                 ..
             })]
         ));
+    }
+
+    #[test]
+    fn a_peak_measured_with_headroom_suggests_that_much_less() {
+        let mut dialog = dialog();
+        // Half scale again, but the measurement asked for 2 dB of headroom: 4 dB
+        // of gain rather than 6, floored onto the ladder at byte 21.
+        dialog.apply_measured_peak(vgms_synth::Peak {
+            max_level: 0x4000,
+            clipped: false,
+            headroom_db: 2.0,
+        });
+        assert_eq!(dialog.volume_modifier, "21");
+        // The readout still shows the peak as measured, and says why the factor
+        // stops short of it.
+        let readout = dialog.volume_modifier_readout();
+        assert!(readout.contains("peak -6.0 dBFS"), "{readout}");
+        assert!(readout.contains("2 dB headroom"), "{readout}");
     }
 
     #[test]
@@ -652,6 +677,7 @@ mod tests {
         dialog.measured = Some(vgms_synth::Peak {
             max_level: 0x4000, // half scale -> +6 dB = 0x20 = 32
             clipped: false,
+            headroom_db: 0.0,
         });
         dialog.set_modifier_from_peak(dialog.measured.expect("seeded"));
         assert_eq!(dialog.volume_modifier, "32");
@@ -671,6 +697,7 @@ mod tests {
         dialog.apply_measured_peak(vgms_synth::Peak {
             max_level: 0x7FFF,
             clipped: true,
+            headroom_db: 0.0,
         });
         let readout = dialog.volume_modifier_readout();
         assert!(readout.contains("dBFS"), "{readout}");

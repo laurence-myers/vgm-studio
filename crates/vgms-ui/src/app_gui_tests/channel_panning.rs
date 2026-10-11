@@ -527,9 +527,10 @@ fn match_volume_measures_the_peak_and_sets_the_volume() {
     // exactly as the scan task does.
     let rate = harness.state().config.audio.frequency;
     let file = std::sync::Arc::new(vgms_core::convert::opl_song_to_vgm_file(&song).unwrap());
-    let peak = vgms_synth::measure_vgm_peak(file, rate);
+    let method = vgms_synth::PeakResampling::default().method(Default::default());
+    let peak = vgms_synth::measure_vgm_peak(file, rate, method);
     let expected = vgms_core::volume_modifier_factor(vgms_core::nearest_volume_modifier(
-        vgms_core::boost_for_peak(peak.max_level),
+        vgms_core::boost_for_peak(peak.gain_level()),
     ));
     assert_eq!(
         harness.state().config.audio.boost,
@@ -608,11 +609,12 @@ fn match_volume_measures_a_non_opl_vgm() {
     // same generic engine at the same rate.
     let rate = harness.state().config.audio.frequency;
     let file = std::sync::Arc::new(harness.state().editor.vgm().unwrap().clone());
-    let peak = vgms_synth::measure_vgm_peak(file, rate);
+    let method = vgms_synth::PeakResampling::default().method(Default::default());
+    let peak = vgms_synth::measure_vgm_peak(file, rate, method);
     assert!(peak.max_level > 0, "the SN76489 tone is audible");
     assert_eq!(
         harness.state().config.audio.boost,
-        vgms_core::matched_volume(peak.max_level),
+        vgms_core::matched_volume(peak.gain_level()),
         "the volume is matched to the measured peak; status={:?}",
         harness.state().status
     );

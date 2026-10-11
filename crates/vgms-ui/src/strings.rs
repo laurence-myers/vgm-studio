@@ -641,6 +641,11 @@ pub(crate) const SETTINGS_DEVICE_HOVER: &str =
     "The board's serial port. Recognised boards are matched by USB ID.";
 pub(crate) const SETTINGS_RESAMPLING_HOVER: &str = "How non-OPL chips are resampled. Sinc is \
      band-limited and accurate; linear is aliased but crunchy.";
+pub(crate) const SETTINGS_PEAK_RESAMPLING_HOVER: &str = "How a song is rendered to measure its peak \
+     volume (Match, Measure, Scan Volumes). Linear is fast but can read up to \
+     2 dB under what a sinc render peaks at, so the default keeps 2 dB of \
+     headroom back from the gain it suggests. Sinc is slower; same as playback \
+     measures what you hear.";
 pub(crate) const SETTINGS_OPTIMIZER_HOVER: &str = "Which optimiser shrinks a VGM on Edit > Optimize and pack export. \
      Automatic drops redundant writes with the built-in pass -- only ever \
      writes no core can hear, so chips with a cycle-accurate core keep every \
