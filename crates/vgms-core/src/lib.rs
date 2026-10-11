@@ -17,6 +17,7 @@ pub mod doc_source;
 pub mod error;
 pub mod io;
 pub mod loopfind;
+pub mod opl_patch;
 pub mod opl_state;
 pub mod optimize;
 pub mod pack;

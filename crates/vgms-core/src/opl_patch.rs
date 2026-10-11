@@ -1,0 +1,38 @@
+//! OPL instruments: finding them in a register log, and writing them back.
+//!
+//! A VGM or a DRO holds nothing but timed register writes. An "instrument"
+//! exists only as the operator-register state of a channel at the instant its
+//! key-on bit rises -- so this module's first job is a decompilation: walk the
+//! stream, snapshot each voice as it is keyed, and fold the snapshots that are
+//! the same timbre into one [`OplPatch`].
+//!
+//! Three things a naive snapshot gets wrong, and what is done about each:
+//!
+//! - **Volume is not timbre.** Drivers scale velocity and fade by rewriting the
+//!   carrier's total level. The level is normalised out of a patch's identity,
+//!   so one instrument played at forty velocities is one patch, not forty.
+//! - **Identity is per key-on, not per channel.** Two drums alternating on one
+//!   channel are two patches; one patch cycling through nine channels is one.
+//! - **A write is not a mutation until time passes.** Drivers load a patch and
+//!   key it in one zero-time burst, in either order. The snapshot is taken when
+//!   the clock next advances, so both orders give the same patch.
+//!
+//! Only the YM3812 (alone or as a dual pair) and the YMF262 are modelled, which
+//! are the OPLs the editor's projection covers.
+//!
+//! | module | holds |
+//! |---|---|
+//! | [`slots`] | which operator slots and registers belong to which voice |
+//! | [`patch`] | the patch itself, its fields, and its identity |
+//! | [`extract`] | the key-on-edge walker that yields a [`PatchSet`] |
+
+pub mod extract;
+pub mod patch;
+pub mod slots;
+
+pub use extract::{
+    AutomationEvent, ExtractOptions, ExtractWarning, NoteInstance, PatchEntry, PatchId, PatchSet,
+    Pitch, extract, extract_vgm,
+};
+pub use patch::{FieldSet, OpField, Operator, OplPatch, PatchField, PatchIdentity, PatchKind};
+pub use slots::{ChannelId, DrumKind};

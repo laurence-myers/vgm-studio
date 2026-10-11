@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use vgms_core::opl_patch::{ExtractOptions, PatchSet, extract_vgm};
 use vgms_core::undo::{
     DeleteCommands, DeleteInstructions, ReplaceStream, ReplaceVgm, UpdateHeader,
 };
@@ -235,6 +236,11 @@ pub struct Editor {
     /// [`Self::ensure_folds`] whenever the document's length has changed since it
     /// was last built, so it always matches what is loaded.
     fold: FoldMap,
+    /// The instruments last extracted from the document, with the revision and
+    /// the options they were read at. Keyed on the revision rather than
+    /// invalidated by hand: every stream edit bumps it, so a stale set simply
+    /// stops matching.
+    instruments: Option<(u64, ExtractOptions, Arc<PatchSet>)>,
 }
 
 impl Editor {
@@ -301,6 +307,33 @@ impl Editor {
     #[must_use]
     pub fn vgm_arc(&self) -> Option<Arc<VgmFile>> {
         self.vgm_source.clone()
+    }
+
+    /// The instruments the loaded OPL document plays, or `None` when it is not
+    /// an OPL document (or nothing is open).
+    ///
+    /// A DRO is read through the same VGM projection that plays it, so what is
+    /// found is what is heard -- the projection supplies the waveform-select
+    /// enable a v1 capture leaves out. The note indices in the set are therefore
+    /// rows of that projection, not of the DRO.
+    ///
+    /// Extraction walks the whole stream, so the result is kept until the
+    /// stream next changes.
+    pub fn instruments(&mut self, options: ExtractOptions) -> Option<Arc<PatchSet>> {
+        if let Some((revision, cached, set)) = &self.instruments
+            && *revision == self.revision
+            && *cached == options
+        {
+            return Some(Arc::clone(set));
+        }
+        let set = match (&self.dro, &self.vgm) {
+            (Some(song), _) => extract_vgm(&convert::opl_song_to_vgm_file(song).ok()?, options)?,
+            (None, Some(file)) => extract_vgm(file, options)?,
+            (None, None) => return None,
+        };
+        let set = Arc::new(set);
+        self.instruments = Some((self.revision, options, Arc::clone(&set)));
+        Some(set)
     }
 
     /// The timeline the waveform and the transport read from: the OPL song's
@@ -1736,6 +1769,46 @@ mod tests {
         assert!(editor.revision() > before);
         assert!(editor.can_undo());
         assert_eq!(editor.undo_description(), Some("Delete Instruction(s)"));
+    }
+
+    #[test]
+    fn instruments_are_read_once_per_revision() {
+        let (mut editor, _) = loaded(&tone_song());
+        let options = ExtractOptions::default();
+        let first = editor
+            .instruments(options)
+            .expect("a DRO is an OPL document");
+        assert_eq!(first.patches.len(), 1);
+        assert_eq!(first.notes.len(), 1);
+        // Asking again hands back the same set, not a second walk.
+        let again = editor.instruments(options).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        // Different options are a different question.
+        let merged = editor
+            .instruments(ExtractOptions {
+                merge_modulator_level: true,
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &merged));
+
+        // An edit to the stream makes the cached set stale.
+        editor.selection.select_only(0);
+        assert!(editor.delete_selection());
+        let after = editor.instruments(options).unwrap();
+        assert!(!Arc::ptr_eq(&first, &after));
+    }
+
+    #[test]
+    fn a_document_that_is_not_opl_has_no_instruments() {
+        let mut editor = Editor::new();
+        assert!(editor.instruments(ExtractOptions::default()).is_none());
+        let picked = PickedFile {
+            name: "md.vgm".to_owned(),
+            path: None,
+            bytes: mega_drive_vgm(),
+        };
+        editor.load(picked).unwrap();
+        assert!(editor.instruments(ExtractOptions::default()).is_none());
     }
 
     #[test]
