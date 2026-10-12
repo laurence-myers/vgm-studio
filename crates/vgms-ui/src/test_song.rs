@@ -338,6 +338,74 @@ pub(crate) fn instruments_vgm() -> VgmFile {
     vgms_core::vgm::file::read("instruments.vgm", &instruments_vgm_bytes()).unwrap()
 }
 
+/// An OPL2 song whose one instrument *moves*: nine notes at three velocities
+/// that each drop the carrier's level over the first two ticks and flip its
+/// waveform on the second (a macro), then wobble the pitch (a software
+/// vibrato) -- and a tenth note that fades its own way instead.
+pub(crate) fn macro_vgm_bytes() -> Vec<u8> {
+    fn write(stream: &mut Vec<u8>, reg: u8, value: u8) {
+        stream.extend_from_slice(&[0x5A, reg, value]);
+    }
+    /// One 60 Hz tick.
+    fn tick(stream: &mut Vec<u8>) {
+        stream.push(0x62);
+    }
+
+    let mut stream = Vec::new();
+    // Waveform select on, then the instrument.
+    write(&mut stream, 0x01, 0x20);
+    for (reg, value) in [
+        (0x20, 0x21),
+        (0x40, 0x1A),
+        (0x60, 0xF2),
+        (0x80, 0x53),
+        (0xE0, 0x00),
+        (0x23, 0x01),
+        (0x63, 0xF3),
+        (0x83, 0x74),
+        (0xC0, 0x08),
+    ] {
+        write(&mut stream, reg, value);
+    }
+    for note in 0..10u8 {
+        let level = [0, 6, 12][usize::from(note % 3)];
+        write(&mut stream, 0x43, level);
+        write(&mut stream, 0xE3, 0x00);
+        write(&mut stream, 0xA0, 0x98);
+        write(&mut stream, 0xB0, 0x31);
+        tick(&mut stream);
+        if note == 9 {
+            // The odd one out: a fade of its own, no flip, no wobble.
+            for step in 1..=4 {
+                write(&mut stream, 0x43, level + step * 5);
+                tick(&mut stream);
+            }
+        } else {
+            write(&mut stream, 0x43, level + 3);
+            tick(&mut stream);
+            write(&mut stream, 0x43, level + 6);
+            write(&mut stream, 0xE3, 0x02);
+            tick(&mut stream);
+            tick(&mut stream);
+            for _ in 0..4 {
+                for fnum in [0x9A, 0x98, 0x96, 0x98] {
+                    write(&mut stream, 0xA0, fnum);
+                    tick(&mut stream);
+                }
+            }
+        }
+        write(&mut stream, 0xB0, 0x11);
+        tick(&mut stream);
+        tick(&mut stream);
+    }
+    assemble_opl2_vgm("macro.vgm", &stream)
+}
+
+/// [`macro_vgm_bytes`] read as a [`VgmFile`], the way the editor holds it.
+pub(crate) fn macro_vgm() -> VgmFile {
+    vgms_core::vgm::file::read("macro.vgm", &macro_vgm_bytes()).unwrap()
+}
+
 /// A DRO v2 song whose first instruction is a delay and whose header length
 /// disagrees with the summed delays -- both load-time warnings at once.
 pub(crate) fn bogus_leading_delay_song() -> DroSong {

@@ -833,6 +833,46 @@ pub(crate) const INSTRUMENTS_REPLACE_HOVER: &str =
     "Load an OPLI instrument file over this instrument. It must be the same kind of voice.";
 pub(crate) const INSTRUMENTS_DRO_CONVERTS: &str = "A DRO cannot store an instrument edit: applying one turns this song into a VGM, \
      as Convert to VGM would.";
+pub(crate) const INSTRUMENTS_MOTION_HOVER: &str = "What the song does to this instrument's registers while a note is held. \
+     A macro is what nearly every note does, at the same moment: part of the instrument. \
+     The rest is performance.";
+pub(crate) const INSTRUMENTS_MACRO_LEVEL_HOVER: &str = "How far the level moves from the note's own at this step: \
+     positive is quieter, each step 0.75 dB. The same at any velocity.";
+pub(crate) const INSTRUMENTS_MACRO_VALUE_HOVER: &str = "The value the field takes at this step.";
+
+pub(crate) fn instruments_macro(carriers: usize, notes: usize, tick_ms: f64) -> String {
+    format!("Macro, made by {carriers} of {notes} notes. One tick is {tick_ms:.1} ms.")
+}
+pub(crate) fn instruments_lfo(
+    kind: vgms_core::opl_patch::macros::LfoKind,
+    notes: usize,
+    depth: u16,
+    period_ticks: u32,
+    period_ms: u32,
+) -> String {
+    use vgms_core::opl_patch::macros::LfoKind;
+    let unit = match kind {
+        LfoKind::Vibrato => "frequency-number units",
+        LfoKind::Tremolo => "level steps",
+    };
+    let notes = if notes == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{notes} notes")
+    };
+    format!(
+        "Software {} on {notes}: {depth} {unit} deep, every {period_ticks} ticks ({period_ms} ms). \
+         Left as the song has it.",
+        kind.name()
+    )
+}
+pub(crate) fn instruments_loose_notes(notes: usize) -> String {
+    if notes == 1 {
+        "1 note makes changes of its own, which are left as they are.".to_owned()
+    } else {
+        format!("{notes} notes make changes of their own, which are left as they are.")
+    }
+}
 pub(crate) const APP_STATUS_INSTRUMENTS_UNCHANGED: &str =
     "The edits change nothing the song plays.";
 pub(crate) const APP_INSTRUMENTS_APPLIED_TITLE: &str = "Instruments applied";

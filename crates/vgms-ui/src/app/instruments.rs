@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use vgms_core::opl_patch::rewrite::MacroEdit;
 use vgms_core::opl_patch::{
     Audition, ExtractOptions, OplPatch, PatchId, PatchSet, Pitch, audition_vgm,
 };
@@ -46,12 +47,13 @@ impl VgmStudioApp {
         &mut self,
         set: &PatchSet,
         edits: &[(PatchId, OplPatch)],
+        macro_edits: &[MacroEdit],
         names: Vec<String>,
         selected: usize,
     ) {
         // An audition holds the output; the song is about to need it back.
         self.end_audition();
-        let outcome = match self.editor.apply_instrument_edits(set, edits) {
+        let outcome = match self.editor.apply_instrument_edits(set, edits, macro_edits) {
             Ok(outcome) => outcome,
             Err(message) => {
                 self.alerts.push_back(Alert::error(message));
@@ -63,8 +65,17 @@ impl VgmStudioApp {
             self.status = crate::strings::APP_STATUS_INSTRUMENTS_UNCHANGED.to_owned();
             return;
         }
+        // An instrument counts once whether its registers, its macro or both
+        // were edited.
+        let mut touched: Vec<PatchId> = edits
+            .iter()
+            .map(|&(id, _)| id)
+            .chain(macro_edits.iter().map(|edit| edit.patch))
+            .collect();
+        touched.sort_unstable();
+        touched.dedup();
         self.status = crate::strings::app_status_instruments_applied(
-            edits.len(),
+            touched.len(),
             report.notes,
             report.rewritten,
             report.injected,

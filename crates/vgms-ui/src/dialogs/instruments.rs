@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use egui_extras::{Column, TableBuilder};
 use vgms_core::OplType;
+use vgms_core::opl_patch::macros::{self, MotionSet, PatchMotion};
+use vgms_core::opl_patch::rewrite::MacroEdit;
 use vgms_core::opl_patch::wopl::{self, WoplInstrument};
 use vgms_core::opl_patch::{
     OpField, OplPatch, PatchEntry, PatchField, PatchId, PatchKind, PatchSet, WAVEFORM_NAMES,
@@ -36,6 +38,11 @@ pub struct InstrumentsDialog {
     names: Vec<String>,
     /// Each instrument's working copy; starts as the extracted patch.
     patches: Vec<OplPatch>,
+    /// What the instruments do after their key-on: macros, software LFOs.
+    motion: MotionSet,
+    /// Each instrument's macro step values as edited; starts as the macro's
+    /// own, and is empty for an instrument with no macro.
+    step_values: Vec<Vec<i16>>,
     selected: usize,
     /// The song's file name, which an exported bank is named after.
     song_name: String,
@@ -46,13 +53,57 @@ pub struct InstrumentsDialog {
 impl InstrumentsDialog {
     #[must_use]
     pub fn new(set: Arc<PatchSet>, song_name: &str, converts: bool) -> Self {
+        let motion = macros::analyse(&set);
         Self {
             names: set.patches.iter().map(|entry| entry.name.clone()).collect(),
             patches: set.patches.iter().map(|entry| entry.patch).collect(),
+            step_values: motion.patches.iter().map(macro_values).collect(),
+            motion,
             selected: 0,
             song_name: song_name.to_owned(),
             converts,
             set,
+        }
+    }
+
+    /// The macro steps that differ from what the song does.
+    #[must_use]
+    pub fn macro_edits(&self) -> Vec<MacroEdit> {
+        let mut edits = Vec::new();
+        for (patch, (moves, values)) in self
+            .motion
+            .patches
+            .iter()
+            .zip(&self.step_values)
+            .enumerate()
+        {
+            let original = macro_values(moves);
+            for (step, (&value, &was)) in values.iter().zip(&original).enumerate() {
+                if value != was {
+                    edits.push(MacroEdit { patch, step, value });
+                }
+            }
+        }
+        edits
+    }
+
+    /// The selected instrument's macro step values, as edited.
+    #[cfg(test)]
+    pub(crate) fn macro_steps(&self) -> &[i16] {
+        self.step_values
+            .get(self.selected)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Sets one step of the selected instrument's macro, as its widget does.
+    #[cfg(test)]
+    pub(crate) fn set_macro_step(&mut self, step: usize, value: i16) {
+        if let Some(slot) = self
+            .step_values
+            .get_mut(self.selected)
+            .and_then(|values| values.get_mut(step))
+        {
+            *slot = value;
         }
     }
 
@@ -113,12 +164,14 @@ impl InstrumentsDialog {
     /// Asks the app to rewrite the song with every edit made here.
     fn on_apply(&self, actions: &mut Vec<Action>) {
         let edits = self.edits();
-        if edits.is_empty() {
+        let macro_edits = self.macro_edits();
+        if edits.is_empty() && macro_edits.is_empty() {
             return;
         }
         actions.push(Action::Edit(EditAction::ApplyInstruments {
             set: Arc::clone(&self.set),
             edits,
+            macro_edits,
             names: self.names.clone(),
             selected: self.selected,
         }));
@@ -136,12 +189,18 @@ impl InstrumentsDialog {
         self.patches.get(index)
     }
 
-    /// Whether instrument `index` has been changed from what was extracted.
+    /// Whether instrument `index` has been changed from what was extracted: its
+    /// registers, or a step of its macro.
     fn is_edited(&self, index: usize) -> bool {
         self.set
             .patches
             .get(index)
             .is_some_and(|entry| entry.patch != self.patches[index])
+            || self
+                .motion
+                .patches
+                .get(index)
+                .is_some_and(|moves| macro_values(moves) != self.step_values[index])
     }
 
     /// Selects an instrument, as a click on its row does.
@@ -222,7 +281,7 @@ impl InstrumentsDialog {
         // works from values read here and reports its clicks through cells.
         let has_selection = !self.set.is_empty();
         let edited = has_selection && self.is_edited(self.selected);
-        let any_edited = !self.edits().is_empty();
+        let any_edited = !self.edits().is_empty() || !self.macro_edits().is_empty();
         let apply = std::cell::Cell::new(false);
         let replace = std::cell::Cell::new(false);
         let close = std::cell::Cell::new(false);
@@ -310,6 +369,7 @@ impl InstrumentsDialog {
             && let Some(entry) = self.set.patches.get(self.selected)
         {
             self.patches[self.selected] = entry.patch;
+            self.step_values[self.selected] = macro_values(&self.motion.patches[self.selected]);
         }
         if audition.get() {
             self.on_audition(actions);
@@ -545,7 +605,112 @@ impl InstrumentsDialog {
                 }
             });
         }
+        self.motion_section(ui, palette, selected, waveform_max);
     }
+
+    /// What the selected instrument does after its key-on: its macro, with each
+    /// step's value editable, the software LFOs found on its notes, and how
+    /// many notes go their own way. Nothing at all for one that holds still.
+    fn motion_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        selected: usize,
+        waveform_max: u8,
+    ) {
+        let moves = &self.motion.patches[selected];
+        if moves.is_still() {
+            return;
+        }
+        let entry = &self.set.patches[selected];
+        ui.add_space(8.0);
+        crate::theme::separator_clipped(ui, palette);
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("After the key-on")
+                .color(palette.data_label)
+                .strong(),
+        )
+        .on_hover_text(crate::strings::INSTRUMENTS_MOTION_HOVER);
+
+        if let Some(found) = &moves.patch_macro {
+            ui.label(crate::strings::instruments_macro(
+                found.carriers,
+                entry.note_count,
+                f64::from(self.motion.tick_samples) / 44.1,
+            ));
+            let values = &mut self.step_values[selected];
+            egui::Grid::new("instrument-macro-grid")
+                .num_columns(4)
+                .spacing([22.0, 4.0])
+                .show(ui, |ui| {
+                    for title in ["Tick", "Time", "Field", "Value"] {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .color(palette.data_label)
+                                .strong(),
+                        );
+                    }
+                    ui.end_row();
+                    for (step, value) in found.steps.iter().zip(values.iter_mut()) {
+                        ui.label(step.tick.to_string());
+                        ui.label(format!("{} ms", self.motion.ticks_to_ms(step.tick)));
+                        ui.label(step.field.label(entry.patch.kind));
+                        // A level step is a distance from the note's own level,
+                        // either way; anything else is a value in the field's
+                        // range.
+                        let max = i16::from(match step.field {
+                            PatchField::Op {
+                                field: OpField::Waveform,
+                                ..
+                            } => waveform_max,
+                            field => field.max(),
+                        });
+                        let widget = if step.is_relative() {
+                            egui::DragValue::new(value)
+                                .range(-max..=max)
+                                .custom_formatter(|v, _| format!("{v:+}"))
+                        } else {
+                            egui::DragValue::new(value).range(0..=max)
+                        };
+                        ui.add(widget.speed(0.1))
+                            .on_hover_text(if step.is_relative() {
+                                crate::strings::INSTRUMENTS_MACRO_LEVEL_HOVER
+                            } else {
+                                crate::strings::INSTRUMENTS_MACRO_VALUE_HOVER
+                            });
+                        ui.end_row();
+                    }
+                });
+        }
+        for lfo in &moves.lfos {
+            ui.colored_label(
+                palette.muted,
+                crate::strings::instruments_lfo(
+                    lfo.kind,
+                    lfo.notes,
+                    lfo.depth,
+                    lfo.period_ticks,
+                    self.motion.ticks_to_ms(lfo.period_ticks),
+                ),
+            );
+        }
+        if moves.loose_notes > 0 {
+            ui.colored_label(
+                palette.muted,
+                crate::strings::instruments_loose_notes(moves.loose_notes),
+            );
+        }
+    }
+}
+
+/// A macro's step values, in step order; empty where there is no macro.
+fn macro_values(moves: &PatchMotion) -> Vec<i16> {
+    moves
+        .patch_macro
+        .as_ref()
+        .map(|found| found.steps.iter().map(|step| step.value).collect())
+        .unwrap_or_default()
 }
 
 /// `name` made safe to offer as a file name: the characters no filesystem here
@@ -837,6 +1002,7 @@ mod tests {
             Action::Edit(EditAction::ApplyInstruments {
                 set: sent,
                 edits,
+                macro_edits,
                 names,
                 selected,
             }),
@@ -848,8 +1014,69 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].0, 2);
         assert_eq!(edits[0].1.get(decay), 3);
+        assert!(macro_edits.is_empty());
         assert_eq!(names[2], "Snare");
         assert_eq!(*selected, 2);
+    }
+
+    fn macro_dialog() -> InstrumentsDialog {
+        let file = crate::test_song::macro_vgm();
+        let set = Arc::new(extract_vgm(&file, ExtractOptions::default()).unwrap());
+        InstrumentsDialog::new(set, "macro.vgm", false)
+    }
+
+    #[test]
+    fn the_macro_fixture_has_a_macro_a_vibrato_and_one_loose_note() {
+        let dialog = macro_dialog();
+        assert_eq!(dialog.patch_count(), 1);
+        let moves = &dialog.motion.patches[0];
+        let found = moves.patch_macro.as_ref().expect("a macro");
+        assert_eq!(found.carriers, 9);
+        // Level +3, then on the second tick level +6 and the waveform flip.
+        assert_eq!(dialog.macro_steps(), [3, 6, 2]);
+        let ticks: Vec<u32> = found.steps.iter().map(|step| step.tick).collect();
+        assert_eq!(ticks, [1, 2, 2]);
+        assert_eq!(moves.loose_notes, 1);
+        assert_eq!(moves.lfos.len(), 1);
+        assert_eq!(moves.lfos[0].notes, 9);
+        assert_eq!(moves.lfos[0].period_ticks, 4);
+    }
+
+    #[test]
+    fn an_edited_macro_step_is_an_edit_to_apply() {
+        let mut dialog = macro_dialog();
+        assert!(dialog.macro_edits().is_empty());
+        assert!(!dialog.is_edited(0));
+
+        dialog.set_macro_step(1, 9);
+        assert!(dialog.is_edited(0), "the instrument shows as changed");
+        assert_eq!(
+            dialog.macro_edits(),
+            [MacroEdit {
+                patch: 0,
+                step: 1,
+                value: 9
+            }]
+        );
+        // The registers themselves are untouched.
+        assert!(dialog.edits().is_empty());
+
+        let mut actions = Vec::new();
+        dialog.on_apply(&mut actions);
+        let [
+            Action::Edit(EditAction::ApplyInstruments {
+                edits, macro_edits, ..
+            }),
+        ] = &actions[..]
+        else {
+            panic!("expected an apply, got {actions:?}")
+        };
+        assert!(edits.is_empty());
+        assert_eq!(macro_edits.len(), 1);
+
+        // Setting it back leaves nothing to apply.
+        dialog.set_macro_step(1, 6);
+        assert!(dialog.macro_edits().is_empty());
     }
 
     #[test]

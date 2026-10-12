@@ -75,6 +75,8 @@ pub enum EditAction {
             vgms_core::opl_patch::PatchId,
             vgms_core::opl_patch::OplPatch,
         )>,
+        /// The macro steps changed, beside the instruments' own registers.
+        macro_edits: Vec<vgms_core::opl_patch::rewrite::MacroEdit>,
         names: Vec<String>,
         selected: usize,
     },

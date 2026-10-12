@@ -23,9 +23,10 @@ impl VgmStudioApp {
             EditAction::ApplyInstruments {
                 set,
                 edits,
+                macro_edits,
                 names,
                 selected,
-            } => self.on_apply_instruments(&set, &edits, names, selected),
+            } => self.on_apply_instruments(&set, &edits, &macro_edits, names, selected),
             EditAction::AuditHeader => self.audit_header(),
             EditAction::ConfirmFixHeader => {
                 let fixed = self.editor.fix_header();

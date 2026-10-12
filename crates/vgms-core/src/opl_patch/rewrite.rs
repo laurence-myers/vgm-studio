@@ -78,7 +78,7 @@ const BURST_SCAN_LIMIT: usize = 512;
 /// What a rewrite did, for the status line and the caller's own judgement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RewriteReport {
-    /// Notes that play an edited patch.
+    /// Notes that play an edited patch, or carry an edited macro.
     pub notes: usize,
     /// Writes whose value was changed where they stood.
     pub rewritten: usize,
@@ -188,6 +188,9 @@ pub fn apply_with_macros(
     // Each edited macro step, as the value to write at the row that makes it.
     let mut step_values: HashMap<(usize, PatchField), u8> = HashMap::new();
     let mut step_clamps = 0;
+    // The notes a macro edit reaches whose patch is not itself edited: they
+    // are notes the rewrite changes all the same.
+    let mut macro_notes: HashSet<usize> = HashSet::new();
     if !macro_edits.is_empty() {
         let motion = macros::analyse(set);
         for edit in macro_edits {
@@ -231,6 +234,9 @@ pub fn apply_with_macros(
                 };
                 step_clamps += usize::from(base + edit.value != i16::from(value));
                 step_values.insert((event.index, step.field), value);
+                if by_patch[note.patch].is_none() {
+                    macro_notes.insert(at);
+                }
             }
         }
     }
@@ -243,6 +249,7 @@ pub fn apply_with_macros(
 
     let mut rewriter = Rewriter::new(&opl, stream, set, by_patch, step_values);
     rewriter.report.clamped += step_clamps;
+    rewriter.report.notes += macro_notes.len();
     let orig_loop = file.loop_index();
     let orig_loop_end = file.loop_end_index();
     let mut loop_at = None;
@@ -1214,6 +1221,7 @@ mod tests {
         };
         let (rewritten, report) = apply_with_macros(&file, &set, &[], &[deeper]).unwrap();
         assert_eq!(report.rewritten, 4, "one write on each of the four notes");
+        assert_eq!(report.notes, 4);
         assert_eq!(report.injected, 0);
         assert_eq!(report.clamped, 0);
 

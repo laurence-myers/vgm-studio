@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vgms_core::opl_patch::rewrite::{self, RewriteReport};
+use vgms_core::opl_patch::rewrite::{self, MacroEdit, RewriteReport};
 use vgms_core::opl_patch::{ExtractOptions, OplPatch, PatchId, PatchSet, extract_vgm};
 use vgms_core::undo::{
     DeleteCommands, DeleteInstructions, ReplaceStream, ReplaceVgm, UpdateHeader,
@@ -352,7 +352,8 @@ impl Editor {
     ///
     /// `set` must be the one [`Self::instruments`] gave for the song as it now
     /// stands; the rewrite refuses a stale one. An edit that changes nothing
-    /// leaves the document, and its undo history, alone.
+    /// leaves the document, and its undo history, alone. `macro_edits` change
+    /// steps of the instruments' macros in the same pass.
     ///
     /// A DRO cannot hold the result: its edit runs over the same VGM projection
     /// that plays it, and the document *becomes* that VGM -- as Convert to VGM
@@ -366,10 +367,12 @@ impl Editor {
         &mut self,
         set: &PatchSet,
         edits: &[(PatchId, OplPatch)],
+        macro_edits: &[MacroEdit],
     ) -> Result<InstrumentEditOutcome, String> {
         if let Some(song) = self.dro.as_ref() {
             let file = convert::dro_to_vgm(song).map_err(|e| e.to_string())?;
-            let (edited, report) = rewrite::apply(&file, set, edits).map_err(|e| e.to_string())?;
+            let (edited, report) = rewrite::apply_with_macros(&file, set, edits, macro_edits)
+                .map_err(|e| e.to_string())?;
             let changed = report.rewritten > 0 || report.injected > 0;
             if changed {
                 self.load_vgm(edited, None);
@@ -384,7 +387,8 @@ impl Editor {
             .vgm
             .as_mut()
             .ok_or(crate::strings::EDITOR_NO_SONG_LOADED)?;
-        let (edited, report) = rewrite::apply(file, set, edits).map_err(|e| e.to_string())?;
+        let (edited, report) =
+            rewrite::apply_with_macros(file, set, edits, macro_edits).map_err(|e| e.to_string())?;
         if report.rewritten > 0 || report.injected > 0 {
             self.vgm_undo
                 .execute(Box::new(ReplaceVgm::new("Edit Instruments", edited)), file);
@@ -1883,7 +1887,7 @@ mod tests {
         let original = editor.vgm().unwrap().clone();
         let edit = attack_edit(&set);
 
-        let outcome = editor.apply_instrument_edits(&set, &[edit]).unwrap();
+        let outcome = editor.apply_instrument_edits(&set, &[edit], &[]).unwrap();
         assert!(!outcome.converted);
         assert!(outcome.report.rewritten > 0);
         assert_eq!(outcome.report.notes, 2);
@@ -1905,7 +1909,7 @@ mod tests {
         let set = editor.instruments(ExtractOptions::default()).unwrap();
         let same = (0, set.patches[0].patch);
         let before = editor.revision();
-        let outcome = editor.apply_instrument_edits(&set, &[same]).unwrap();
+        let outcome = editor.apply_instrument_edits(&set, &[same], &[]).unwrap();
         assert_eq!(outcome.report, RewriteReport::default());
         assert_eq!(editor.revision(), before);
         assert!(!editor.can_undo());
@@ -1920,7 +1924,7 @@ mod tests {
         // The song changes under the set.
         editor.selection.select_only(0);
         assert!(editor.delete_selection());
-        assert!(editor.apply_instrument_edits(&set, &[edit]).is_err());
+        assert!(editor.apply_instrument_edits(&set, &[edit], &[]).is_err());
     }
 
     /// A DRO cannot store the result, so the document becomes the VGM it plays
@@ -1930,7 +1934,7 @@ mod tests {
         let (mut editor, _) = loaded(&tone_song());
         let set = editor.instruments(ExtractOptions::default()).unwrap();
         let edit = attack_edit(&set);
-        let outcome = editor.apply_instrument_edits(&set, &[edit]).unwrap();
+        let outcome = editor.apply_instrument_edits(&set, &[edit], &[]).unwrap();
         assert!(outcome.converted);
         assert!(editor.dro_song().is_none());
         assert!(editor.vgm().is_some_and(VgmFile::is_opl));

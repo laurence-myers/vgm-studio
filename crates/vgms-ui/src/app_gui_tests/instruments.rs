@@ -482,6 +482,104 @@ fn replacing_from_a_file_loads_it_into_the_selected_slot() {
 }
 
 #[test]
+fn a_macro_is_shown_with_the_lfo_and_the_loose_notes() {
+    let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
+    open_instruments(&mut harness);
+    for text in [
+        "After the key-on",
+        "Macro, made by 9 of 10 notes",
+        "Software vibrato on 9 notes",
+        "1 note makes changes of its own",
+    ] {
+        assert!(
+            harness.query_by_label_contains(text).is_some(),
+            "{text:?} should be shown"
+        );
+    }
+}
+
+#[test]
+fn an_instrument_that_holds_still_has_no_motion_section() {
+    let (mut harness, _handles) = harness_with_song(&tone_song());
+    open_instruments(&mut harness);
+    assert!(
+        harness
+            .query_by_label_contains("After the key-on")
+            .is_none()
+    );
+}
+
+#[test]
+fn applying_a_macro_edit_rewrites_the_step_on_every_note_that_makes_it() {
+    let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
+    let original = harness.state().editor.vgm().unwrap().clone();
+    open_instruments(&mut harness);
+    harness
+        .state_mut()
+        .dialogs
+        .instruments
+        .as_mut()
+        .unwrap()
+        .set_macro_step(1, 9);
+    harness.run_steps(3);
+
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
+    let app = harness.state();
+    assert_eq!(
+        app.status,
+        "Edited 1 instrument across 9 note(s): 9 write(s) changed."
+    );
+    assert_eq!(app.editor.undo_description(), Some("Edit Instruments"));
+    // Reopened on the rewritten song: the macro now *is* the edit.
+    let dialog = app.dialogs.instruments.as_ref().unwrap();
+    assert_eq!(dialog.macro_steps(), [3, 9, 2]);
+    assert!(dialog.macro_edits().is_empty());
+
+    harness.state_mut().dialogs.instruments = None;
+    act(&mut harness, Action::Edit(EditAction::Undo));
+    harness.run();
+    assert_eq!(harness.state().editor.vgm().unwrap(), &original);
+}
+
+#[test]
+fn reset_puts_a_macro_back_too() {
+    let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
+    open_instruments(&mut harness);
+    harness
+        .state_mut()
+        .dialogs
+        .instruments
+        .as_mut()
+        .unwrap()
+        .set_macro_step(0, -4);
+    harness.run_steps(3);
+    // The mixer behind the dialog has a Reset of its own; the dialog is drawn
+    // after it, so its button is the last so named.
+    harness
+        .get_all_by_label("Reset")
+        .last()
+        .expect("the dialog's Reset")
+        .click();
+    harness.run_steps(3);
+    let dialog = harness.state().dialogs.instruments.as_ref().unwrap();
+    assert_eq!(dialog.macro_steps(), [3, 6, 2]);
+    assert!(dialog.macro_edits().is_empty());
+}
+
+#[test]
+fn snapshot_instruments_dialog_macro() {
+    let (mut harness, _handles) = build_sized(
+        Some(picked_vgm(&crate::test_song::macro_vgm())),
+        false,
+        true,
+        egui::vec2(1000.0, 1000.0),
+    );
+    open_instruments(&mut harness);
+    settled_snapshot(&mut harness, "instruments_dialog_macro");
+}
+
+#[test]
 fn snapshot_instruments_dialog() {
     let (mut harness, _handles) = build_sized(
         Some(picked_vgm(&instruments_vgm())),
