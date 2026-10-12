@@ -1370,8 +1370,17 @@ impl VgmStudioApp {
         // applies; it ends with its note, or with the dialog that started it.
         let auditioning = self.auditioning;
         if auditioning {
-            if !playing || self.audio.is_finished() || self.dialogs.instruments.is_none() {
+            let put_down = self.keyboard_put_down(ctx.input(|input| input.time));
+            if !playing
+                || self.audio.is_finished()
+                || self.dialogs.instruments.is_none()
+                || put_down
+            {
                 self.end_audition();
+            } else if self.keyboard.is_some() {
+                // A keyboard's keys bring their own frames; these are only to
+                // notice it being put down.
+                ctx.request_repaint_after(Duration::from_millis(250));
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }

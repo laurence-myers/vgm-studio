@@ -117,9 +117,41 @@ const fn keyboard_base(octave: u8) -> u8 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeldBy {
     /// A key of the typing keyboard.
-    Key(egui::Key),
+    Key {
+        /// Where the key is: what tells one key from another. Its physical
+        /// position where the windowing layer gives one, else its name.
+        place: egui::Key,
+        /// What it typed when it went down, which is the name egui keeps it
+        /// under and may not be the name it comes up with.
+        typed: egui::Key,
+    },
     /// The pointer, on the piano strip.
     Pointer,
+}
+
+impl HeldBy {
+    /// Whether `other` is the same key, or the pointer again.
+    fn is(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Key { place, .. }, Self::Key { place: other, .. }) => place == other,
+            (Self::Pointer, Self::Pointer) => true,
+            _ => false,
+        }
+    }
+}
+
+/// One thing the keyboard or the piano strip did this frame.
+enum KeyboardEvent {
+    /// A key or the pointer went down on a note.
+    Down(HeldBy, u8),
+    /// A key came up: where it is, and what it types now -- `None` when the
+    /// release was not seen and is only being inferred.
+    KeyUp {
+        place: egui::Key,
+        typed: Option<egui::Key>,
+    },
+    /// The pointer left the key it was holding.
+    PointerUp,
 }
 
 /// What Export writes for the selected instrument.
@@ -239,8 +271,9 @@ impl InstrumentsDialog {
             return;
         }
         let base = keyboard_base(self.view.octave);
-        let mut pressed: Vec<(HeldBy, u8)> = Vec::new();
-        let mut released: Vec<HeldBy> = Vec::new();
+        // What happened, in the order it happened: a key struck and let go
+        // within one frame is still a note.
+        let mut happened: Vec<KeyboardEvent> = Vec::new();
         ctx.input(|input| {
             for event in &input.events {
                 let egui::Event::Key {
@@ -253,28 +286,41 @@ impl InstrumentsDialog {
                 else {
                     continue;
                 };
+                // A key is the key in its place, whatever it types: the rows
+                // are then the rows on any layout, and a key is still itself
+                // when Shift changes what it is called.
+                let place = physical_key.unwrap_or(*key);
                 if !*down {
-                    released.push(HeldBy::Key(*key));
+                    happened.push(KeyboardEvent::KeyUp {
+                        place,
+                        typed: Some(*key),
+                    });
                     continue;
                 }
                 // Not the repeats of a held key, not a shortcut, and not while
                 // a name is being typed.
-                if *repeat || self.name_focused || modifiers.command || modifiers.alt {
+                if *repeat
+                    || self.name_focused
+                    || modifiers.command
+                    || modifiers.ctrl
+                    || modifiers.alt
+                {
                     continue;
                 }
-                // By where the key is rather than what it types, so the rows
-                // are the rows on any layout.
-                if let Some(semitone) = piano::key_semitone(physical_key.unwrap_or(*key)) {
-                    pressed.push((HeldBy::Key(*key), base + semitone));
+                if let Some(semitone) = piano::key_semitone(place) {
+                    happened.push(KeyboardEvent::Down(
+                        HeldBy::Key { place, typed: *key },
+                        base + semitone,
+                    ));
                 }
             }
             // A key whose release never came -- the window lost the keyboard
             // under it -- would otherwise sound for ever.
             for &(by, _) in &self.held {
-                if let HeldBy::Key(key) = by
-                    && (!input.focused || !input.keys_down.contains(&key))
+                if let HeldBy::Key { place, typed } = by
+                    && (!input.focused || !input.keys_down.contains(&typed))
                 {
-                    released.push(by);
+                    happened.push(KeyboardEvent::KeyUp { place, typed: None });
                 }
             }
         });
@@ -288,40 +334,70 @@ impl InstrumentsDialog {
             .map(|&(_, note)| note);
         if pointed != pointing {
             if pointed.is_some() {
-                released.push(HeldBy::Pointer);
+                happened.push(KeyboardEvent::PointerUp);
             }
             if let Some(note) = pointing {
-                pressed.push((HeldBy::Pointer, note));
+                happened.push(KeyboardEvent::Down(HeldBy::Pointer, note));
             }
         }
 
-        for by in released {
-            if let Some(at) = self.held.iter().position(|&(held, _)| held == by) {
+        let selected = self.selected.min(self.patches.len().saturating_sub(1));
+        let patch = self.patches[selected];
+        let depth = self.set.patches[selected].depth;
+        // Names egui still has down for keys that have come up under another.
+        let mut misnamed: Vec<egui::Key> = Vec::new();
+        for event in happened {
+            let lifted = match event {
+                KeyboardEvent::Down(by, note) => {
+                    let already = self.held.iter().any(|&(held, _)| held.is(by));
+                    if note <= vgms_core::opl_patch::live::NOTE_MAX && !already {
+                        let sounding = self.held.iter().any(|&(_, other)| other == note);
+                        self.held.push((by, note));
+                        if !sounding {
+                            actions.push(Action::Playback(PlaybackAction::KeyboardNoteOn {
+                                patch: Box::new(patch),
+                                note,
+                                depth,
+                            }));
+                            self.sounding = Some(patch);
+                        }
+                    }
+                    continue;
+                }
+                KeyboardEvent::KeyUp { place, typed } => {
+                    let at = self.held.iter().position(
+                        |&(held, _)| matches!(held, HeldBy::Key { place: p, .. } if p == place),
+                    );
+                    // It went down under one name and came up under another:
+                    // egui files keys by name, and would go on believing the
+                    // first held -- every later press of it a repeat.
+                    if let (Some(at), Some(now)) = (at, typed)
+                        && let HeldBy::Key { typed: was, .. } = self.held[at].0
+                        && was != now
+                    {
+                        misnamed.push(was);
+                    }
+                    at
+                }
+                KeyboardEvent::PointerUp => self
+                    .held
+                    .iter()
+                    .position(|&(held, _)| held == HeldBy::Pointer),
+            };
+            if let Some(at) = lifted {
                 let (_, note) = self.held.remove(at);
+                // Two keys can hold one note; it sounds until the last lets go.
                 if !self.held.iter().any(|&(_, other)| other == note) {
                     actions.push(Action::Playback(PlaybackAction::KeyboardNoteOff { note }));
                 }
             }
         }
-        let selected = self.selected.min(self.patches.len().saturating_sub(1));
-        let patch = self.patches[selected];
-        let depth = self.set.patches[selected].depth;
-        for (by, note) in pressed {
-            if note > vgms_core::opl_patch::live::NOTE_MAX
-                || self.held.iter().any(|&(held, _)| held == by)
-            {
-                continue;
-            }
-            let sounding = self.held.iter().any(|&(_, other)| other == note);
-            self.held.push((by, note));
-            if !sounding {
-                actions.push(Action::Playback(PlaybackAction::KeyboardNoteOn {
-                    patch: Box::new(patch),
-                    note,
-                    depth,
-                }));
-                self.sounding = Some(patch);
-            }
+        if !misnamed.is_empty() {
+            ctx.input_mut(|input| {
+                for key in &misnamed {
+                    input.keys_down.remove(key);
+                }
+            });
         }
         if self.held.is_empty() {
             self.sounding = None;

@@ -796,10 +796,17 @@ fn the_typing_keyboard_keys_a_note_and_lets_it_go() {
                 .iter()
                 .all(|write| write.target.kind == vgms_core::ChipKind::Ymf262)
         );
+        // Not the song's loop, but one of its own: the bed is played round and
+        // round, so a session lasts as long as it is being played and not as
+        // long as the bed happens to be.
         assert_eq!(
             audio.loops.last(),
-            Some(&None),
-            "the song's loop is not its"
+            Some(&Some(vgms_synth::LoopConfig {
+                start: 0,
+                end: file.len(),
+                count: LoopCount::Infinite,
+                start_frames: 0,
+            }))
         );
     }
     let pitch = note_pitch(72);
@@ -893,10 +900,130 @@ fn a_shortcut_is_not_a_note() {
     toggle_keyboard(&mut harness);
     harness.key_down_modifiers(Modifiers::COMMAND, Key::Z);
     harness.run_steps(3);
-    harness.key_up_modifiers(Modifiers::COMMAND, Key::Z);
+    // The modifier let go first, the key still down and repeating: still the
+    // shortcut's key, not a new one.
+    harness.key_down(Key::Z);
+    harness.run_steps(3);
+    harness.key_up(Key::Z);
     harness.run_steps(3);
     assert_eq!(handles.audio.borrow().load_count, 0);
     assert!(held_notes(&harness).is_empty());
+}
+
+/// The key in the semicolon's place, as the windowing layer reports it: under
+/// the name of whatever it types just then, which Shift changes.
+fn semicolon_key(typed: Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key: typed,
+        physical_key: Some(Key::Semicolon),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// Shift going down under a held key changes what the key is *called* when it
+/// comes up. It is still the same key, and its note must still be let go --
+/// and must still play the next time.
+#[test]
+fn a_key_is_let_go_by_where_it_is_not_by_what_it_types() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+
+    // `;` is the D sharp over the top row's octave. It goes down as `;`...
+    harness.event(semicolon_key(Key::Semicolon, true));
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [75]);
+    // ...and, Shift now held, comes up as `:`.
+    harness.event(semicolon_key(Key::Colon, false));
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty(), "the note was let go");
+
+    // The key is not left for dead: it plays again.
+    harness.event(semicolon_key(Key::Semicolon, true));
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [75]);
+    harness.event(semicolon_key(Key::Semicolon, false));
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+}
+
+#[test]
+fn losing_the_window_lets_go_of_every_key() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.key_down(Key::E);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness).len(), 2);
+
+    // Alt-tab, or a file picker opening over the window: the releases go to
+    // whatever took the keyboard.
+    harness.event(egui::Event::WindowFocused(false));
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+    let (_, value) = last_key_write(&handles).expect("a key-off");
+    assert_eq!(value & 0x20, 0);
+}
+
+/// Re-reading the instruments (the "modulator level is volume" box) rebuilds
+/// the dialog. The new one holds no keys, so the chip must hold no notes: the
+/// release of a key held across the rebuild has nothing left to match.
+#[test]
+fn rereading_the_instruments_lets_go_of_held_notes() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [72]);
+
+    act(
+        &mut harness,
+        Action::Edit(EditAction::OpenInstruments {
+            merge_modulator_level: true,
+        }),
+    );
+    harness.run_steps(12);
+    assert!(
+        held_notes(&harness).is_empty(),
+        "a new dialog holds nothing"
+    );
+    assert!(
+        harness
+            .state()
+            .keyboard
+            .as_ref()
+            .is_none_or(|session| session.voices.held_notes().is_empty()),
+        "and neither does the chip"
+    );
+    let (_, value) = last_key_write(&handles).expect("a key-off");
+    assert_eq!(value & 0x20, 0);
+}
+
+/// With no output to be had, the first key says so. The keys pressed behind
+/// that alert are not more attempts, and not more alerts.
+#[test]
+fn a_keyboard_with_no_output_says_so_once() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+
+    handles.audio.borrow_mut().fail_next_load = true;
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    assert_eq!(harness.state().alerts.len(), 1);
+
+    handles.audio.borrow_mut().fail_next_load = true;
+    harness.key_down(Key::W);
+    harness.key_down(Key::E);
+    harness.run_steps(3);
+    assert_eq!(harness.state().alerts.len(), 1);
+    let audio = handles.audio.borrow();
+    assert!(audio.fail_next_load, "no second attempt was made");
+    assert_eq!(audio.load_count, 0);
 }
 
 #[test]
@@ -995,6 +1122,58 @@ fn switching_the_keyboard_off_lets_go_of_what_it_held() {
             .all(|write| (0xB0..0xB9).contains(&write.addr) && write.data & 0x20 == 0),
         "{offs:?}"
     );
+}
+
+/// How many test frames a stretch of seconds is: the harness steps a quarter
+/// of a second at a time.
+fn frames(seconds: f32) -> usize {
+    (seconds * 4.0).ceil() as usize
+}
+
+/// A keyboard put down gives the output back: one key press must not hold the
+/// device open, rendering silence, for as long as the dialog stays up.
+#[test]
+fn a_keyboard_left_alone_gives_the_output_back() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+    assert!(harness.state().keyboard.is_some());
+
+    // Long enough for a release to ring out, the session is still there...
+    harness.run_steps(frames(3.0));
+    assert!(harness.state().keyboard.is_some());
+    assert!(handles.audio.borrow().playing);
+
+    // ...and a good while after the last note, it is not.
+    harness.run_steps(frames(12.0));
+    assert!(harness.state().keyboard.is_none());
+    assert!(!harness.state().auditioning);
+    assert!(!handles.audio.borrow().playing, "the output was let go");
+
+    // The next key simply starts another.
+    harness.key_down(Key::W);
+    harness.run_steps(3);
+    assert!(harness.state().keyboard.is_some());
+    assert_eq!(handles.audio.borrow().load_count, 2);
+}
+
+/// What ends a session is silence, not time: a note held for longer than the
+/// session would wait on an idle keyboard is still held.
+#[test]
+fn a_held_note_keeps_the_session() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(frames(30.0));
+    assert!(harness.state().keyboard.is_some());
+    assert!(handles.audio.borrow().playing);
+    assert_eq!(held_notes(&harness), [72]);
+    assert_eq!(handles.audio.borrow().load_count, 1);
 }
 
 #[test]

@@ -36,8 +36,10 @@ use crate::util::VGM_SAMPLE_RATE;
 use crate::vgm::VgmFile;
 use crate::vgm::data::{append_wait, command};
 
-/// How long the bed lasts. A keyboard left alone this long lets go of the
-/// audio output, and takes it again with the next key.
+/// How long the bed is. Not how long a keyboard can be played: whoever plays
+/// the bed loops it, end to start, for as long as the keyboard is in use (the
+/// engine's loop leaves the chip alone, so held notes cross the seam). Long
+/// only so that the seam comes round seldom.
 const BED_SECONDS: u64 = 600;
 
 /// The rate a YMF262 at the canonical clock steps its oscillators:
@@ -66,6 +68,9 @@ const fn low(reg: u8, value: u8) -> RegWrite {
 
 /// A silent YMF262 VGM named `name`: OPL3 mode on, nothing keyed, and ten
 /// minutes of nothing after it -- the song a keyboard's notes are written into.
+///
+/// Meant to be looped whole, every row of it, for as long as the keyboard is
+/// played; played once it simply ends, and takes the held notes with it.
 ///
 /// # Errors
 /// If the assembled file does not read back -- which would be a bug here, not
@@ -168,6 +173,12 @@ impl LiveVoices {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether any note is being held.
+    #[must_use]
+    pub fn is_holding(&self) -> bool {
+        self.voices.iter().any(|voice| voice.held.is_some())
     }
 
     /// The notes being held, in no particular order.

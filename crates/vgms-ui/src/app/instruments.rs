@@ -11,6 +11,21 @@ use vgms_synth::LiveWrite;
 
 use super::*;
 
+/// How long a keyboard session outlasts its last note, in seconds: long enough
+/// for a release to ring out and for a player to draw breath, short enough
+/// that a keyboard put down is not an audio device held open.
+const KEYBOARD_LINGER_SECS: f64 = 10.0;
+
+/// The Instruments dialog's keyboard, while it has the audio output.
+#[derive(Debug)]
+pub(super) struct KeyboardSession {
+    /// The notes being held, and what the chip holds for them.
+    pub(super) voices: LiveVoices,
+    /// When the last held note was let go, by egui's clock; `None` while one
+    /// is held, or until the frame after the session began.
+    quiet_since: Option<f64>,
+}
+
 /// `writes` addressed to the one chip an audition or a keyboard bed plays:
 /// the first YMF262.
 fn live_writes(writes: &[RegWrite]) -> Vec<LiveWrite> {
@@ -54,6 +69,10 @@ impl VgmStudioApp {
             .instruments
             .as_ref()
             .map(InstrumentsDialog::view);
+        // But not the keys it was holding: the new dialog knows of none, so a
+        // key held across the rebuild would have no release to match, and its
+        // note would sound until the dialog closed.
+        self.keyboard_silence();
         match self.editor.instruments(options) {
             Some(set) => {
                 let mut dialog = InstrumentsDialog::new(set, &name, converts);
@@ -181,16 +200,18 @@ impl VgmStudioApp {
         };
         match audition_vgm("audition.vgm", patch, audition) {
             Ok(file) => {
-                self.borrow_output(file);
+                self.borrow_output(file, false);
             }
             Err(error) => self.alerts.push_back(Alert::error(error.to_string())),
         }
     }
 
     /// Plays `file` in the song's place, as an audition: the one note of the
-    /// Audition button, or the silent bed the keyboard keys its notes into.
-    /// Returns whether it is playing; a failure is already on the alert queue.
-    fn borrow_output(&mut self, file: VgmFile) -> bool {
+    /// Audition button played once, or -- `endless` -- the silent bed the
+    /// keyboard keys its notes into, played round and round until the session
+    /// is ended. Returns whether it is playing; a failure is already on the
+    /// alert queue.
+    fn borrow_output(&mut self, file: VgmFile, endless: bool) -> bool {
         // `load` tears down the song's stream whether or not it succeeds, so
         // the revision goes first -- and with it any keyboard session, whose
         // notes were keyed into the stream this one replaces.
@@ -198,6 +219,15 @@ impl VgmStudioApp {
         self.auditioning = false;
         self.keyboard = None;
         self.audio.pause();
+        // Every row, from the first: the loop does not reset the chip, so a
+        // held note crosses the seam, and the bed's one write is the same
+        // each time round.
+        let looped = endless.then(|| LoopConfig {
+            start: 0,
+            end: file.len(),
+            count: LoopCount::Infinite,
+            start_frames: 0,
+        });
         let source = vgms_synth::AudioSource::Vgm(Arc::new(file));
         if let Err(message) = self.audio.load(source, &self.config.audio) {
             self.alerts.push_back(Alert::error(message));
@@ -209,7 +239,7 @@ impl VgmStudioApp {
         self.audio.set_chip_muting(ChipMuting::new());
         self.audio.set_chip_panning(ChipPanning::new());
         self.audio.set_chip_trims(ChipTrims::new());
-        self.audio.set_loop(None);
+        self.audio.set_loop(looped);
         if let Err(message) = self.audio.play() {
             self.audio.unload();
             self.alerts.push_back(Alert::error(message));
@@ -250,16 +280,45 @@ impl VgmStudioApp {
                     return None;
                 }
             };
-            if !self.borrow_output(file) {
+            if !self.borrow_output(file, true) {
                 return None;
             }
-            self.keyboard = Some(LiveVoices::new());
+            self.keyboard = Some(KeyboardSession {
+                voices: LiveVoices::new(),
+                quiet_since: None,
+            });
         }
-        self.keyboard.as_mut()
+        self.keyboard.as_mut().map(|session| &mut session.voices)
+    }
+
+    /// Whether the keyboard has been put down: a session is running, holds no
+    /// note, and has held none for [`KEYBOARD_LINGER_SECS`]. `now` is egui's
+    /// clock.
+    ///
+    /// What ends a session is silence rather than time. It borrows the audio
+    /// output and renders the chip for as long as it lasts, so one key press
+    /// must not cost that for as long as the dialog stays open -- and a note
+    /// being held must never be cut off for having been held a long time.
+    pub(super) fn keyboard_put_down(&mut self, now: f64) -> bool {
+        let Some(session) = self.keyboard.as_mut() else {
+            return false;
+        };
+        if session.voices.is_holding() {
+            session.quiet_since = None;
+            return false;
+        }
+        now - *session.quiet_since.get_or_insert(now) >= KEYBOARD_LINGER_SECS
     }
 
     /// Keys `note` (a MIDI note number) with `patch` and holds it.
     pub(super) fn keyboard_note_on(&mut self, patch: &OplPatch, note: u8, depth: u8) {
+        // An alert is in front of the dialog and has the user's attention; its
+        // keys are not notes. This is also what keeps a keyboard with no output
+        // to play through from stacking an alert for every key pressed behind
+        // the first.
+        if !self.alerts.is_empty() {
+            return;
+        }
         let Some(voices) = self.keyboard_voices() else {
             return;
         };
@@ -269,16 +328,16 @@ impl VgmStudioApp {
 
     /// Lets go of `note`. Nothing, with no keyboard session to hold it.
     pub(super) fn keyboard_note_off(&mut self, note: u8) {
-        if let Some(voices) = self.keyboard.as_mut() {
-            let writes = live_writes(&voices.note_off(note));
+        if let Some(session) = self.keyboard.as_mut() {
+            let writes = live_writes(&session.voices.note_off(note));
             self.audio.write_live(&writes);
         }
     }
 
     /// Brings the notes being held up to date with an edited `patch`.
     pub(super) fn keyboard_retouch(&mut self, patch: &OplPatch) {
-        if let Some(voices) = self.keyboard.as_mut() {
-            let writes = live_writes(&voices.retouch(patch));
+        if let Some(session) = self.keyboard.as_mut() {
+            let writes = live_writes(&session.voices.retouch(patch));
             self.audio.write_live(&writes);
         }
     }
@@ -286,8 +345,8 @@ impl VgmStudioApp {
     /// Lets go of every held note. The session stays: its releases ring out,
     /// and the next key is two writes rather than a reload.
     pub(super) fn keyboard_silence(&mut self) {
-        if let Some(voices) = self.keyboard.as_mut() {
-            let writes = live_writes(&voices.release_all());
+        if let Some(session) = self.keyboard.as_mut() {
+            let writes = live_writes(&session.voices.release_all());
             self.audio.write_live(&writes);
         }
     }
