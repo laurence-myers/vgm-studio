@@ -824,6 +824,19 @@ impl Walker {
                 _ => {}
             }
         }
+        if was_rhythm && !is_rhythm {
+            // The three channels are melodic voices again. The chip keeps a
+            // channel's own key bit apart from the drum keys all through
+            // rhythm mode, so one written while its operators were drums is
+            // live now: a note that starts without a key edge, as one does
+            // when a four-operator pair splits.
+            for channel in 6..9 {
+                let channel = ChannelId::new(bank, channel);
+                if self.key[channel.flat()] {
+                    self.open(PatchKind::TwoOp, channel, index, false);
+                }
+            }
+        }
     }
 
     /// A pair forming or splitting re-routes operators under whatever is keyed,
@@ -1699,6 +1712,62 @@ mod tests {
         assert_eq!(set.patches[0].note_count, 2);
         assert_eq!(set.patches[2].patch.ops[1], Operator::from_bytes(BASS_CAR));
         assert_eq!(set.notes[0].channel, ChannelId::new(Bank::Low, 7));
+    }
+
+    /// Leaving rhythm mode hands channels 7-9 back to their melodic voices, and
+    /// a key bit written while they were drums is live again -- the chip keeps
+    /// it all along, apart from the drum keys in `0xBD`. So a voice keyed
+    /// through rhythm mode starts sounding as a note when the mode goes off,
+    /// with no key edge of its own; the same thing a four-operator pair
+    /// splitting does.
+    #[test]
+    fn a_key_held_through_rhythm_mode_is_a_note_once_the_mode_is_left() {
+        let mut song = Song::default();
+        song.load(Bank::Low, 7, PIANO_MOD, PIANO_CAR, 0x08)
+            .low(0xBD, 0x20)
+            // Keyed while its operators are the hi-hat and the snare: not a note.
+            .key_on(Bank::Low, 7)
+            .wait(500)
+            // Rhythm mode off, the key still down.
+            .low(0xBD, 0x00)
+            .wait(1000)
+            .key_off(Bank::Low, 7)
+            .wait(100);
+        // Eleven writes of patch, the mode, two of key-on and a wait come first.
+        let rhythm_off = 15;
+        assert!(matches!(
+            song.0[rhythm_off],
+            Some(Instruction::Register {
+                reg: 0xBD,
+                value: 0x00,
+                ..
+            })
+        ));
+
+        let set = song.extract(OplType::Opl2);
+        assert_eq!(set.notes.len(), 1, "{:?}", set.notes);
+        let note = &set.notes[0];
+        assert_eq!(note.kind, PatchKind::TwoOp);
+        assert_eq!(note.channel, ChannelId::new(Bank::Low, 7));
+        assert_eq!(note.index, rhythm_off, "it begins where the mode ends");
+        assert_eq!(note.start_samples, 500);
+        assert_eq!(note.end_samples, Some(1500));
+        assert_eq!(set.patches[0].patch.ops[0], Operator::from_bytes(PIANO_MOD));
+        // The key-on that went by while the channel was a drum is still said.
+        assert_eq!(
+            set.warnings,
+            [ExtractWarning::RhythmChannelKeyed { count: 1 }]
+        );
+
+        // A channel not keyed when the mode goes off starts nothing.
+        let mut quiet = Song::default();
+        quiet
+            .load(Bank::Low, 7, PIANO_MOD, PIANO_CAR, 0x08)
+            .low(0xBD, 0x20)
+            .wait(500)
+            .low(0xBD, 0x00)
+            .wait(500);
+        assert!(quiet.extract(OplType::Opl2).notes.is_empty());
     }
 
     #[test]

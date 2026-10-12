@@ -565,7 +565,25 @@ impl<'a> Rewriter<'a> {
                             .copied()
                             .unwrap_or(original);
                         let target = self.target(note, patch_field, written, true);
-                        if target != original {
+                        if field == OpField::Waveform && !self.rewritten.opl3 {
+                            // A YM3812's waveform register means what it holds
+                            // only with waveform select on -- which the chip
+                            // being written may have and the original not, or
+                            // may need and not have. So the question is not
+                            // whether the value changed but what this chip
+                            // will make of the byte about to be written.
+                            if target != 0 && !self.rewritten.waveform_enabled(bank) {
+                                self.enable_waveforms(bank);
+                            }
+                            let plays = if self.rewritten.waveform_enabled(bank) {
+                                new & 0x03
+                            } else {
+                                0
+                            };
+                            if plays != target {
+                                new = with_field(new, field.mask(), target);
+                            }
+                        } else if target != original {
                             new = with_field(new, field.mask(), target);
                         }
                     }
@@ -608,6 +626,27 @@ impl<'a> Rewriter<'a> {
             self.rewritten.store(bank, reg, value);
             self.report.injected += 1;
         }
+    }
+
+    /// Switches waveform select on, on a YM3812 that is about to be asked for
+    /// something other than a sine.
+    ///
+    /// Until it is on the chip plays sines whatever its waveform registers
+    /// hold, and a song that never switched it on may have left anything in
+    /// them. So they are cleared first -- every one that holds a waveform, on
+    /// every operator of the chip -- and only then is the enable written.
+    /// Nothing changes its sound at the switch; each register takes a waveform
+    /// again when a note that wants one writes it, or is checked at its key-on.
+    fn enable_waveforms(&mut self, bank: Bank) {
+        for slot in (0..0x16u8).filter(|&slot| slot_owner(slot).is_some()) {
+            let reg = OPERATOR_REGISTERS[OpField::Waveform.group()] + slot;
+            let held = self.rewritten.raw(bank, reg);
+            if held & 0x03 != 0 {
+                self.inject(bank, reg, with_field(held, OpField::Waveform.mask(), 0));
+            }
+        }
+        let enable = self.rewritten.raw(bank, WAVEFORM_ENABLE_REGISTER) | WAVEFORM_SELECT_ENABLE;
+        self.inject(bank, WAVEFORM_ENABLE_REGISTER, enable);
     }
 
     /// The registers of `note`'s bank that its own key-on burst writes. Those
@@ -671,9 +710,7 @@ impl<'a> Rewriter<'a> {
             .iter()
             .any(|&(_, field, target)| field == OpField::Waveform && target != 0);
         if needs_waveforms && !self.rewritten.opl3 && !self.rewritten.waveform_enabled(bank) {
-            let enable =
-                self.rewritten.raw(bank, WAVEFORM_ENABLE_REGISTER) | WAVEFORM_SELECT_ENABLE;
-            self.inject(bank, WAVEFORM_ENABLE_REGISTER, enable);
+            self.enable_waveforms(bank);
         }
 
         // One write per register that has a field out of place.
@@ -880,6 +917,79 @@ mod tests {
                 assert_eq!(bytes(&restored), bytes(&file), "patch {id}");
             }
         }
+    }
+
+    /// A YM3812 plays a sine whatever its waveform registers hold until
+    /// waveform select is switched on, and some songs never switch it on. An
+    /// edit that asks for another waveform has to switch it on -- also when
+    /// the driver writes the waveform register inside the key-on burst, after
+    /// the key, where the check before the key-on does not look.
+    #[test]
+    fn a_waveform_edit_switches_waveform_select_on_wherever_the_register_is_written() {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08);
+        for _ in 0..2 {
+            // The key first, then the waveform registers, in one burst.
+            song.key_on(0)
+                .low(0xE0, 0x00)
+                .low(0xE3, 0x00)
+                .wait(1000)
+                .key_off(0)
+                .wait(100);
+        }
+        let file = song.file();
+        let set = extract(&file);
+        assert_eq!(set.patches.len(), 1);
+
+        let after = edited(set.patches[0].patch, op(1, OpField::Waveform), 2);
+        let (rewritten, report) = apply(&file, &set, &[(0, after)]).unwrap();
+        assert!(!report.waveform_unavailable);
+        let reread = extract(&rewritten);
+        assert_eq!(note_shape(&reread), note_shape(&set));
+        assert_eq!(
+            reread.patches[0].patch, after,
+            "the edit is what the chip plays"
+        );
+        assert!(!reread.patches[0].masked_waveform);
+    }
+
+    /// Switching waveform select on for one instrument must not change another.
+    /// A song that never had it on may hold anything in its waveform registers
+    /// -- the chip was ignoring them -- and those values come alive with it.
+    #[test]
+    fn switching_waveform_select_on_leaves_the_other_instruments_sines() {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08)
+            .load(1, BASS_MOD, BASS_CAR, 0x06);
+        // The bass's driver writes a waveform with every note, into a chip
+        // that is not listening; its modulator's register holds one already.
+        song.low(0xE1, 0x03);
+        for _ in 0..2 {
+            song.note(0, 1000);
+            song.key_on(1)
+                .low(0xE4, 0x02)
+                .wait(1000)
+                .key_off(1)
+                .wait(100);
+        }
+        let file = song.file();
+        let set = extract(&file);
+        assert_eq!(set.patches.len(), 2);
+        let (piano, bass) = (set.patches[0].patch, set.patches[1].patch);
+        let waveform = op(1, OpField::Waveform);
+        assert_eq!(bass.get(waveform), 0, "ignored, so a sine");
+        assert_eq!(bass.get(op(0, OpField::Waveform)), 0);
+
+        let after = edited(piano, waveform, 2);
+        let (rewritten, _) = apply(&file, &set, &[(0, after)]).unwrap();
+        let reread = extract(&rewritten);
+        assert_eq!(note_shape(&reread), note_shape(&set));
+        assert_eq!(reread.patches.len(), 2);
+        assert_eq!(reread.patches[0].patch, after);
+        assert_eq!(
+            reread.patches[1].patch, bass,
+            "the bass still plays sines on both operators"
+        );
     }
 
     /// The trap the key-on check exists for: a driver that loads the envelope
