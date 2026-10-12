@@ -197,6 +197,26 @@ const SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        title: "Instruments dialog",
+        note: Some("Nothing here reaches the song until Apply to Song."),
+        rows: &[
+            (
+                Keys::Text("Drag a knob up / down"),
+                "Set its value: up raises, down lowers",
+            ),
+            (Keys::Text("Scroll over a knob"), "Step its value"),
+            (Keys::Text("Shift+drag / Shift+scroll"), "Fine adjustment"),
+            (
+                Keys::Text("Right-click / double-click a knob"),
+                "Return it to what the song plays",
+            ),
+            (
+                Keys::Text("Click the algorithm or a waveform"),
+                "Step to the next; right-click steps back",
+            ),
+        ],
+    },
+    Section {
         title: "Pack mode",
         note: Some("The tab appears once a pack folder is open."),
         rows: &[

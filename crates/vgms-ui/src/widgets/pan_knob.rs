@@ -1,6 +1,7 @@
 //! Rotary knobs: a domed keycap whose value reads as a 270-degree amber arc. A
 //! per-channel pan knob, a bipolar stereo-spread knob that drives all the pans at
-//! once, and a per-chip trim knob for the chip mixer.
+//! once, a per-chip trim knob for the chip mixer, and a stepped value knob for
+//! the Instruments dialog's patch fields ([`show_value`]).
 //!
 //! Painted in the pad chrome's language, so the knob follows the selected pad
 //! surface (theme default, or a Light/Dark/Grey/Tint override) exactly as the
@@ -325,6 +326,226 @@ pub(crate) fn show_trim(ui: &mut Ui, palette: &Palette, value: &mut u8, label: &
     response.on_hover_text(crate::strings::pan_knob_trim_readout(*value))
 }
 
+/// The footprint of a captioned [`show_value`] knob: a caption, the dial, and
+/// its readout stacked. Wide enough for a five-letter caption in the 8px font,
+/// so four of them make a row an operator panel can sit an envelope over.
+pub(crate) const VALUE_CELL: egui::Vec2 = vec2(42.0, 62.0);
+/// The footprint of an uncaptioned [`show_value`] knob: the dial with its
+/// readout beside it, a table row tall.
+pub(crate) const VALUE_INLINE: egui::Vec2 = vec2(58.0, 24.0);
+/// The dial's side inside a [`VALUE_CELL`].
+const VALUE_DIAL: f32 = 26.0;
+/// The readout window under (or beside) a value knob's dial.
+const READOUT: egui::Vec2 = vec2(32.0, 16.0);
+/// The row height captions and readouts are set in: the DOS font's.
+const TEXT_ROW: f32 = 16.0;
+/// The fewest points of drag one step of a value knob takes, so a knob with
+/// hundreds of steps still spans in a hand's travel while one with two does
+/// not flip at a twitch.
+const STEP_DRAG_POINTS: f32 = 6.0;
+/// The most points of drag one step takes: a four-way knob's quarter-turn.
+const STEP_DRAG_POINTS_MAX: f32 = 22.0;
+/// Points of wheel travel per step: half a mouse notch, so a notch is two
+/// steps and a trackpad's glide still lands on single values.
+const STEP_WHEEL_POINTS: f32 = 25.0;
+
+/// One [`show_value`] knob: what it is called, what it ranges over, and what a
+/// reset returns it to.
+pub(crate) struct ValueKnob<'a> {
+    /// Printed over the dial. `None` draws the compact form -- the dial with
+    /// its readout beside it -- for a knob that is a cell of a table whose
+    /// column already says what it is.
+    pub caption: Option<&'a str>,
+    /// The accessible name, which the headless tests find the knob by; unique
+    /// where the caption ("A") is not.
+    pub label: &'a str,
+    pub range: core::ops::RangeInclusive<i16>,
+    /// What a double-click or right-click returns the knob to.
+    pub default: i16,
+    /// How the readout prints a value: plainly, or signed for a distance.
+    pub format: fn(i16) -> String,
+    /// Inks the readout in the meter's red: something about this value wants
+    /// noticing, and the caller's hover text says what. The readout rather
+    /// than the caption, because its window is dark on every case and the
+    /// plate the caption sits on is not.
+    pub flagged: bool,
+}
+
+/// Applies this frame's gestures to a knob that moves in whole steps, returning
+/// the new value while an input moved it.
+///
+/// The continuous knobs' [`gesture`] scales by the range, which is right for a
+/// pan and wrong for a two-bit field: a wheel notch there is a third of a
+/// step, and rounds to nothing. Here a step is the unit. Dragging up raises,
+/// about [`STEP_DRAG_POINTS`] a step (more for a knob with few of them), and
+/// the wheel counts steps from an accumulator kept per widget, so a slow
+/// scroll still arrives. Shift slows both. The wheel is *taken*: these knobs
+/// sit in a dialog that scrolls, and a knob that turned while its page slid
+/// away under the pointer would be worse than either.
+fn stepped_gesture(
+    ui: &mut Ui,
+    response: &Response,
+    current: i16,
+    min: i16,
+    max: i16,
+) -> Option<i16> {
+    let (low, high) = (f32::from(min), f32::from(max));
+    let steps = (high - low).max(1.0);
+    let slow = if fine_mode(ui) { FINE_FACTOR } else { 1.0 };
+    if response.drag_started() {
+        ui.data_mut(|d| d.insert_temp(response.id, f32::from(current)));
+    }
+    let mut moved = None;
+    if response.dragged() {
+        // The whole range in the continuous knobs' throw, held between the two
+        // per-step bounds.
+        let points_per_step = (1.0 / (DRAG_FRACTION_PER_POINT * steps))
+            .clamp(STEP_DRAG_POINTS, STEP_DRAG_POINTS_MAX)
+            * slow;
+        let travel = -response.drag_delta().y;
+        let raw = ui.data_mut(|d| {
+            let seed = d.get_temp::<f32>(response.id).unwrap_or(f32::from(current));
+            let raw = (seed + travel / points_per_step).clamp(low, high);
+            d.insert_temp(response.id, raw);
+            raw
+        });
+        moved = Some(raw.round() as i16);
+    }
+    if response.drag_stopped() {
+        ui.data_mut(|d| d.remove::<f32>(response.id));
+    }
+    if moved.is_none() && response.hovered() {
+        let scroll = ui.input_mut(|i| core::mem::take(&mut i.smooth_scroll_delta.y));
+        if scroll != 0.0 {
+            let wheel = response.id.with("wheel");
+            let per_step = STEP_WHEEL_POINTS * slow;
+            let total = ui.data_mut(|d| d.get_temp::<f32>(wheel).unwrap_or(0.0)) + scroll;
+            let whole = (total / per_step).trunc();
+            ui.data_mut(|d| d.insert_temp(wheel, total - whole * per_step));
+            if whole != 0.0 {
+                moved = Some((f32::from(current) + whole).clamp(low, high) as i16);
+            }
+        }
+    }
+    moved
+}
+
+/// The dial angle of `value` in `min..=max`, radians clockwise from 12 o'clock:
+/// the bottom of the range at 7:30, the top at 4:30.
+fn value_angle(value: i16, min: i16, max: i16) -> f32 {
+    let span = f32::from(max - min).max(1.0);
+    SWEEP * (f32::from(value.clamp(min, max) - min) / span - 0.5)
+}
+
+/// Draws a knob for a whole-numbered `value` in `knob.range` -- one field of an
+/// OPL patch, one step of a macro.
+///
+/// Dragging up raises it and down lowers it, the wheel steps it while hovered,
+/// and Shift makes either fine. Double-click or right-click returns it to
+/// `knob.default`. The lit arc fills from the bottom of the range up to the
+/// value; a range that runs either side of zero fills from zero instead, the
+/// way the pan knob fills from centre. The whole cell is the handle, caption
+/// and readout included, so the target is as big as the control looks.
+/// Returns the [`Response`]; `response.changed()` is true on the frames the
+/// value moved.
+pub(crate) fn show_value(
+    ui: &mut Ui,
+    palette: &Palette,
+    value: &mut i16,
+    knob: &ValueKnob<'_>,
+) -> Response {
+    let (min, max) = (*knob.range.start(), *knob.range.end());
+    let size = if knob.caption.is_some() {
+        VALUE_CELL
+    } else {
+        VALUE_INLINE
+    };
+    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let enabled = ui.is_enabled();
+
+    if enabled {
+        if let Some(stepped) = stepped_gesture(ui, &response, *value, min, max)
+            && stepped != *value
+        {
+            *value = stepped;
+            response.mark_changed();
+        }
+        let reset = knob.default.clamp(min, max);
+        if (response.double_clicked() || response.secondary_clicked()) && *value != reset {
+            *value = reset;
+            response.mark_changed();
+        }
+    }
+
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(*value), knob.label));
+
+    if ui.is_rect_visible(rect) {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        // The dial and the readout window, by form: stacked under a caption, or
+        // side by side.
+        let (dial, readout) = match knob.caption {
+            Some(caption) => {
+                ui.painter().text(
+                    egui::pos2(rect.center().x, rect.top()),
+                    egui::Align2::CENTER_TOP,
+                    caption,
+                    font.clone(),
+                    palette.label,
+                );
+                let dial = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, rect.top() + TEXT_ROW + VALUE_DIAL / 2.0),
+                    egui::Vec2::splat(VALUE_DIAL),
+                );
+                let readout = egui::Rect::from_center_size(
+                    egui::pos2(rect.center().x, dial.bottom() + 2.0 + READOUT.y / 2.0),
+                    READOUT,
+                );
+                (dial, readout)
+            }
+            None => {
+                let dial = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + SIZE / 2.0, rect.center().y),
+                    egui::Vec2::splat(SIZE),
+                );
+                let readout = egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - READOUT.x / 2.0, rect.center().y),
+                    READOUT,
+                );
+                (dial, readout)
+            }
+        };
+        // A range either side of zero rests unlit at zero; any other fills from
+        // its low end.
+        let from = if min < 0 && max > 0 {
+            value_angle(0, min, max)
+        } else {
+            -SWEEP / 2.0
+        };
+        paint_dial(
+            ui,
+            dial,
+            palette,
+            value_angle(*value, min, max),
+            from,
+            enabled,
+        );
+        let painter = ui.painter();
+        painter.rect_filled(readout, egui::CornerRadius::same(2), palette.data_bg);
+        painter.text(
+            readout.center(),
+            egui::Align2::CENTER_CENTER,
+            (knob.format)(*value),
+            font,
+            if knob.flagged {
+                palette.meter_high
+            } else {
+                palette.data_text
+            },
+        );
+    }
+    response
+}
+
 /// A circular arc as a stroked polyline (the value arc, the cap glint and rim).
 /// Angles are in degrees, clockwise from 3 o'clock in egui's y-down space.
 fn arc(center: Pos2, radius: f32, from_deg: f32, to_deg: f32, stroke: Stroke) -> Shape {
@@ -555,5 +776,18 @@ mod tests {
         assert_eq!(pan_knob_trim_readout(0), "0%");
         assert_eq!(pan_knob_trim_readout(71), "71%");
         assert_eq!(pan_knob_trim_readout(100), "100%");
+    }
+
+    #[test]
+    fn a_value_knob_sweeps_its_range_from_corner_to_corner() {
+        // Whatever the range, its low end is 7:30 and its high end 4:30.
+        for (min, max) in [(0, 1), (0, 15), (0, 63), (-63, 63)] {
+            assert!((value_angle(min, min, max) + SWEEP / 2.0).abs() < 1e-6);
+            assert!((value_angle(max, min, max) - SWEEP / 2.0).abs() < 1e-6);
+        }
+        // A range either side of zero has zero straight up, where it rests unlit.
+        assert!(value_angle(0, -63, 63).abs() < 1e-6);
+        // Out-of-range values stop at the ends rather than winding past them.
+        assert!((value_angle(99, 0, 15) - SWEEP / 2.0).abs() < 1e-6);
     }
 }

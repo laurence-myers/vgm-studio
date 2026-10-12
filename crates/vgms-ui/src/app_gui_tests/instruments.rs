@@ -481,12 +481,24 @@ fn replacing_from_a_file_loads_it_into_the_selected_slot() {
     }
 }
 
+/// Shows the selected instrument's Macro page.
+fn open_macro_page(harness: &mut Harness<'static, VgmStudioApp>) {
+    harness.get_by_label("Macro").click();
+    // The page is a different height's worth of widgets; let it settle as the
+    // dialog did on opening.
+    harness.run_steps(12);
+}
+
 #[test]
-fn a_macro_is_shown_with_the_lfo_and_the_loose_notes() {
+fn the_macro_page_shows_the_macro_the_lfo_and_the_loose_notes() {
     let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
     open_instruments(&mut harness);
+    // It opens on the operators: the macro is a tab away.
+    assert!(harness.query_by_label_contains("Macro on").is_none());
+    assert!(harness.query_by_label("Algorithm").is_some());
+
+    open_macro_page(&mut harness);
     for text in [
-        "After the key-on",
         "Macro on 9 of 10 notes",
         "Software vibrato on 9 notes",
         "1 note has changes of its own",
@@ -496,16 +508,152 @@ fn a_macro_is_shown_with_the_lfo_and_the_loose_notes() {
             "{text:?} should be shown"
         );
     }
+    assert!(
+        harness.query_by_label("Algorithm").is_none(),
+        "the pages take turns"
+    );
 }
 
 #[test]
-fn an_instrument_that_holds_still_has_no_motion_section() {
+fn an_instrument_that_holds_still_has_no_macro_page_to_open() {
     let (mut harness, _handles) = harness_with_song(&tone_song());
     open_instruments(&mut harness);
+    // The tab keeps its place, greyed; a click on it goes nowhere.
+    harness.get_by_label("Macro").click();
+    harness.run_steps(12);
+    assert!(harness.query_by_label("Algorithm").is_some());
+    assert!(harness.query_by_label_contains("Macro on").is_none());
+}
+
+/// The carrier's attack knob, by the name the accessibility tree gives it.
+const CARRIER_ATTACK: &str = "Attack (operator 2)";
+
+#[test]
+fn turning_a_knob_edits_the_working_copy_and_a_right_click_puts_it_back() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    let attack = PatchField::Op {
+        op: 1,
+        field: OpField::Attack,
+    };
+    let dialog = |harness: &Harness<'static, VgmStudioApp>| {
+        let dialog = harness.state().dialogs.instruments.as_ref().unwrap();
+        (dialog.patch(0).unwrap().get(attack), dialog.edits().len())
+    };
+    let (was, edits) = dialog(&harness);
+    assert_eq!(edits, 0);
+
+    // Down lowers it; far enough down is the bottom of its range.
+    let center = harness.get_by_label(CARRIER_ATTACK).rect().center();
+    drag_knob(&mut harness, center, -400.0);
+    assert_eq!(dialog(&harness), (0, 1));
+    assert!(was > 0, "the fixture's carrier has an attack to lose");
+
+    // A short pull up is a few steps, not the top.
+    let center = harness.get_by_label(CARRIER_ATTACK).rect().center();
+    drag_knob(&mut harness, center, 30.0);
+    let (raised, _) = dialog(&harness);
+    assert!(raised > 0 && raised < 15, "{raised}");
+
+    harness.get_by_label(CARRIER_ATTACK).click_secondary();
+    harness.run_steps(3);
+    assert_eq!(
+        dialog(&harness),
+        (was, 0),
+        "back to what the song plays, with nothing left to apply"
+    );
+}
+
+#[test]
+fn clicking_the_algorithm_rewires_the_voice() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    let connection = |harness: &Harness<'static, VgmStudioApp>| {
+        let dialog = harness.state().dialogs.instruments.as_ref().unwrap();
+        dialog.patch(0).unwrap().connection(0)
+    };
+    let was = connection(&harness);
+    harness.get_by_label("Algorithm").click();
+    harness.run_steps(3);
+    assert_eq!(connection(&harness), was ^ 1);
+    // Two operators have two algorithms: the next click is the first again.
+    harness.get_by_label("Algorithm").click();
+    harness.run_steps(3);
+    assert_eq!(connection(&harness), was);
+}
+
+#[test]
+fn clicking_a_waveform_steps_to_the_next() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    let waveform = PatchField::Op {
+        op: 0,
+        field: OpField::Waveform,
+    };
+    let value = |harness: &Harness<'static, VgmStudioApp>| {
+        let dialog = harness.state().dialogs.instruments.as_ref().unwrap();
+        dialog.patch(0).unwrap().get(waveform)
+    };
+    let was = value(&harness);
+    harness.get_by_label("Waveform (operator 1)").click();
+    harness.run_steps(3);
+    // The fixture is a YMF262, which has all eight.
+    assert_eq!(value(&harness), (was + 1) % 8);
+    harness
+        .get_by_label("Waveform (operator 1)")
+        .click_secondary();
+    harness.run_steps(3);
+    assert_eq!(value(&harness), was);
+}
+
+/// A macro step's knob is the dialog's own edit path, not only the test hook.
+#[test]
+fn turning_a_macro_steps_knob_edits_the_step() {
+    let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
+    open_instruments(&mut harness);
+    open_macro_page(&mut harness);
+    let steps = |harness: &Harness<'static, VgmStudioApp>| {
+        let dialog = harness.state().dialogs.instruments.as_ref().unwrap();
+        dialog.macro_steps().to_vec()
+    };
+    assert_eq!(steps(&harness), [3, 6, 2]);
+
+    // The first step is a level, which moves either way from the note's own.
+    let center = harness
+        .get_by_label("Tick 1 Level (operator 2)")
+        .rect()
+        .center();
+    drag_knob(&mut harness, center, -400.0);
+    assert_eq!(steps(&harness), [-63, 6, 2]);
+    harness
+        .get_by_label("Tick 1 Level (operator 2)")
+        .click_secondary();
+    harness.run_steps(3);
+    assert_eq!(steps(&harness), [3, 6, 2]);
+}
+
+/// The page is how the dialog is set up, like the export format: an apply
+/// rebuilds the dialog and must not turn it back to the first tab.
+#[test]
+fn an_apply_keeps_the_page_showing() {
+    let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
+    open_instruments(&mut harness);
+    open_macro_page(&mut harness);
+    harness
+        .state_mut()
+        .dialogs
+        .instruments
+        .as_mut()
+        .unwrap()
+        .set_macro_step(1, 9);
+    harness.run_steps(3);
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
     assert!(
         harness
-            .query_by_label_contains("After the key-on")
-            .is_none()
+            .query_by_label_contains("Macro on 9 of 10 notes")
+            .is_some(),
+        "still on the Macro page"
     );
 }
 
@@ -577,6 +725,19 @@ fn snapshot_instruments_dialog_macro() {
     );
     open_instruments(&mut harness);
     settled_snapshot(&mut harness, "instruments_dialog_macro");
+}
+
+#[test]
+fn snapshot_instruments_dialog_macro_page() {
+    let (mut harness, _handles) = build_sized(
+        Some(picked_vgm(&crate::test_song::macro_vgm())),
+        false,
+        true,
+        egui::vec2(1000.0, 1000.0),
+    );
+    open_instruments(&mut harness);
+    open_macro_page(&mut harness);
+    settled_snapshot(&mut harness, "instruments_dialog_macro_page");
 }
 
 #[test]

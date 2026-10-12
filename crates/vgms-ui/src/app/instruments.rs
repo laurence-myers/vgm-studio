@@ -26,9 +26,20 @@ impl VgmStudioApp {
         // A DRO cannot store an edit; applying one turns it into a VGM, and the
         // dialog says so up front.
         let converts = self.editor.has_dro();
+        // A dialog already up is being rebuilt, not opened: it keeps its
+        // export format and its page.
+        let view = self
+            .dialogs
+            .instruments
+            .as_ref()
+            .map(InstrumentsDialog::view);
         match self.editor.instruments(options) {
             Some(set) => {
-                self.dialogs.instruments = Some(InstrumentsDialog::new(set, &name, converts));
+                let mut dialog = InstrumentsDialog::new(set, &name, converts);
+                if let Some(view) = view {
+                    dialog.set_view(view);
+                }
+                self.dialogs.instruments = Some(dialog);
             }
             // The menu hides the item for anything else, so this is a stale
             // shortcut on a VGM for other chips.
@@ -53,6 +64,12 @@ impl VgmStudioApp {
     ) {
         // An audition holds the output; the song is about to need it back.
         self.end_audition();
+        // Read before anything closes the dialog: converting a DRO does.
+        let view = self
+            .dialogs
+            .instruments
+            .as_ref()
+            .map(InstrumentsDialog::view);
         let outcome = match self.editor.apply_instrument_edits(set, edits, macro_edits) {
             Ok(outcome) => outcome,
             Err(message) => {
@@ -99,16 +116,11 @@ impl VgmStudioApp {
                 ),
             ));
         }
-        let format = self
-            .dialogs
-            .instruments
-            .as_ref()
-            .map(InstrumentsDialog::export_format);
         self.on_open_instruments(set.options.merge_modulator_level);
         if let Some(dialog) = self.dialogs.instruments.as_mut() {
             dialog.carry_over(names, selected);
-            if let Some(format) = format {
-                dialog.set_export_format(format);
+            if let Some(view) = view {
+                dialog.set_view(view);
             }
         }
     }

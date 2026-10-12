@@ -3,10 +3,17 @@
 //!
 //! The table lists each instrument [`vgms_core::opl_patch`] extracted -- what
 //! kind of voice it is, where it first sounds, which channels it visited and how
-//! loudly it was played. Selecting one shows its operators as a grid of the
-//! chip's own bit-fields, which can be changed and auditioned: the audition is a
-//! one-note VGM played through the ordinary audio path, so it sounds as the
-//! song would.
+//! loudly it was played. Selecting one shows it on two pages, behind a tab
+//! strip so the dialog stays one screen tall:
+//!
+//! - **Operators**: the voice as a synth's front panel has it. Each operator is
+//!   a panel -- its envelope drawn over the four knobs that shape it, then its
+//!   level, multiplier and key scaling, its waveform as a picture, and its four
+//!   switches -- beside the algorithm diagram and the feedback knob.
+//! - **Macro**: what the instrument does after its key-on, each step a knob.
+//!
+//! Either can be changed and auditioned: the audition is a one-note VGM played
+//! through the ordinary audio path, so it sounds as the song would.
 //!
 //! Everything edited here is a working copy held by the dialog. The song is not
 //! touched until an edit is applied to it.
@@ -24,12 +31,60 @@ use vgms_core::opl_patch::{
 };
 
 use crate::action::{Action, EditAction, FileAction, PlaybackAction};
+use crate::theme::tabs::{self, Tab};
 use crate::theme::{Palette, bevel};
+use crate::widgets::envelope::Envelope;
+use crate::widgets::pan_knob::{self, VALUE_CELL, ValueKnob};
+use crate::widgets::{algorithm, envelope, wave_select};
 
-/// How tall the instrument table may grow before it scrolls.
-const TABLE_HEIGHT: f32 = 170.0;
+/// How tall the instrument table may grow before it scrolls: its header and
+/// four rows, with a sliver of the fifth to say there are more.
+const TABLE_HEIGHT: f32 = 126.0;
 /// The name field's width: a bank format's 32 characters and a little air.
 const NAME_WIDTH: f32 = 280.0;
+/// How tall an operator's envelope is drawn. Its width is the four knobs under
+/// it, so each stage of the shape sits over the knob that sets it.
+const ENVELOPE_HEIGHT: f32 = 56.0;
+/// The gap between two operator panels.
+const PANEL_GAP: f32 = 6.0;
+/// One of an operator's four switches: a quarter of the knob row, less the gaps.
+const SWITCH_SIZE: egui::Vec2 = egui::vec2(39.0, 22.0);
+/// The gap between two switches, which with [`SWITCH_SIZE`] fills the knob row.
+const SWITCH_GAP: f32 = 4.0;
+/// The least height a page takes: the Operators page's, with one row of
+/// panels. Held on every page, so changing tab does not move the buttons.
+const PAGE_HEIGHT: f32 = 360.0;
+
+/// Which page of the selected instrument is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstrumentPage {
+    /// The operators' knobs, and the voice's algorithm and feedback.
+    #[default]
+    Operators,
+    /// What the instrument does after its key-on.
+    Macro,
+}
+
+impl InstrumentPage {
+    const ALL: [Self; 2] = [Self::Operators, Self::Macro];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Operators => "Operators",
+            Self::Macro => "Macro",
+        }
+    }
+}
+
+/// How the dialog is set up rather than what it holds: what outlives the
+/// dialog being rebuilt on a rewritten or re-read song.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InstrumentsView {
+    /// What the Export button writes.
+    pub export_format: ExportFormat,
+    /// The page last chosen. An instrument with nothing on it shows Operators.
+    pub page: InstrumentPage,
+}
 
 /// What Export writes for the selected instrument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,21 +123,26 @@ pub struct InstrumentsDialog {
     song_name: String,
     /// Whether the song is a DRO, which applying an edit turns into a VGM.
     converts: bool,
-    /// What the Export button writes.
-    export_format: ExportFormat,
+    /// The export format and the page showing.
+    view: InstrumentsView,
 }
 
 impl InstrumentsDialog {
-    /// What the Export button is set to write.
+    /// How the dialog is set up, for the dialog that replaces it.
     #[must_use]
-    pub fn export_format(&self) -> ExportFormat {
-        self.export_format
+    pub fn view(&self) -> InstrumentsView {
+        self.view
     }
 
-    /// Sets what the Export button writes: the dialog's own choice, and how a
-    /// rebuilt dialog takes on its predecessor's.
-    pub fn set_export_format(&mut self, format: ExportFormat) {
-        self.export_format = format;
+    /// Takes on a predecessor's set-up.
+    pub fn set_view(&mut self, view: InstrumentsView) {
+        self.view = view;
+    }
+
+    /// Sets what the Export button writes, as its drop-down does.
+    #[cfg(test)]
+    pub(crate) fn set_export_format(&mut self, format: ExportFormat) {
+        self.view.export_format = format;
     }
 
     #[must_use]
@@ -96,8 +156,23 @@ impl InstrumentsDialog {
             selected: 0,
             song_name: song_name.to_owned(),
             converts,
-            export_format: ExportFormat::default(),
+            view: InstrumentsView::default(),
             set,
+        }
+    }
+
+    /// The page showing for the selected instrument: the one chosen, unless
+    /// that is the Macro page of an instrument that holds still.
+    fn page(&self) -> InstrumentPage {
+        let still = self
+            .motion
+            .patches
+            .get(self.selected)
+            .is_none_or(PatchMotion::is_still);
+        if still {
+            InstrumentPage::Operators
+        } else {
+            self.view.page
         }
     }
 
@@ -284,7 +359,7 @@ impl InstrumentsDialog {
             return;
         };
         let stem = file_stem(name, "instrument");
-        let (suggested_name, bytes) = match self.export_format {
+        let (suggested_name, bytes) = match self.view.export_format {
             ExportFormat::Opli => (
                 format!("{stem}.opli"),
                 wopl::write_opli(&WoplInstrument::from_patch(name, patch)),
@@ -366,8 +441,6 @@ impl InstrumentsDialog {
                 ui.add_space(6.0);
                 self.table(ui, palette);
                 ui.add_space(8.0);
-                crate::theme::separator_clipped(ui, palette);
-                ui.add_space(4.0);
                 self.detail(ui, palette);
             },
             |ui| {
@@ -570,7 +643,7 @@ impl InstrumentsDialog {
                                             ui.label(
                                                 egui::RichText::new("!")
                                                     .monospace()
-                                                    .color(palette.accent),
+                                                    .color(palette.meter_high),
                                             )
                                             .on_hover_text(notes.join("\n"));
                                         }
@@ -586,13 +659,11 @@ impl InstrumentsDialog {
         });
     }
 
-    /// The selected instrument: its name, what is known about it, and its
-    /// operator grid.
+    /// The selected instrument: its name, the tab strip, and the page showing.
     fn detail(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         let selected = self.selected.min(self.patches.len().saturating_sub(1));
         self.selected = selected;
-        let set = Arc::clone(&self.set);
-        let entry = &set.patches[selected];
+        let kind = self.set.patches[selected].patch.kind;
 
         ui.horizontal(|ui| {
             ui.label(
@@ -601,7 +672,7 @@ impl InstrumentsDialog {
                     .strong(),
             );
             super::text_field(ui, palette, &mut self.names[selected], NAME_WIDTH);
-            ui.colored_label(palette.muted, entry.patch.kind.name());
+            ui.colored_label(palette.muted, kind.name());
             // What the footer's Export writes. Beside the name because both
             // are about the file, not the sound.
             ui.add_space(16.0);
@@ -609,84 +680,119 @@ impl InstrumentsDialog {
                 .on_hover_text(crate::strings::INSTRUMENTS_EXPORT_FORMAT_HOVER);
             crate::theme::style_dropdown(ui, palette);
             egui::ComboBox::from_id_salt("instrument-export-format")
-                .selected_text(self.export_format.label())
+                .selected_text(self.view.export_format.label())
                 .show_ui(ui, |ui| {
                     for format in [ExportFormat::Opli, ExportFormat::Fui] {
-                        ui.selectable_value(&mut self.export_format, format, format.label());
+                        ui.selectable_value(&mut self.view.export_format, format, format.label());
                     }
                 });
         });
-        for note in entry_notes(entry) {
-            ui.colored_label(palette.muted, note);
+        ui.add_space(6.0);
+
+        // The Macro tab keeps its place for an instrument that holds still, but
+        // cannot be entered: there would be nothing on it.
+        let still = self.motion.patches[selected].is_still();
+        let page = self.page();
+        let cells = InstrumentPage::ALL.map(|page| {
+            Tab::new(page.label()).enabled(page == InstrumentPage::Operators || !still)
+        });
+        if let Some(clicked) = tabs::strip(ui, palette, &cells, page as usize) {
+            self.view.page = InstrumentPage::ALL[clicked];
         }
+        ui.add_space(6.0);
+
+        // A YM3812 has four waveforms; only a YMF262 has all eight.
+        let waveform_max = if self.set.opl_type == OplType::Opl3 {
+            7
+        } else {
+            3
+        };
+        ui.vertical(|ui| {
+            ui.set_min_height(PAGE_HEIGHT);
+            match page {
+                InstrumentPage::Operators => {
+                    self.operators_page(ui, palette, selected, waveform_max);
+                }
+                InstrumentPage::Macro => self.macro_page(ui, palette, selected, waveform_max),
+            }
+        });
+    }
+
+    /// The Operators page: the voice's algorithm and feedback, what is worth
+    /// saying about the instrument, and a panel per operator.
+    fn operators_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &Palette,
+        selected: usize,
+        waveform_max: u8,
+    ) {
+        let set = Arc::clone(&self.set);
+        let entry = &set.patches[selected];
+        let patch = &mut self.patches[selected];
+
         // Editing a field the song itself rewrites mid-note only half works,
         // and the place to say so is where the edit was made.
         let clashing: Vec<String> = entry
             .mutated_fields
             .iter()
-            .filter(|&field| self.patches[selected].get(field) != entry.patch.get(field))
+            .filter(|&field| patch.get(field) != entry.patch.get(field))
             .map(|field| field_label(field, entry.patch.kind))
             .collect();
-        if !clashing.is_empty() {
-            ui.colored_label(
-                palette.accent,
-                crate::strings::instruments_edit_mutated(&clashing.join(", ")),
-            );
-        }
-        ui.add_space(4.0);
-
-        // A YM3812 has four waveforms; only a YMF262 has all eight.
-        let waveform_max = if set.opl_type == OplType::Opl3 { 7 } else { 3 };
-        let patch = &mut self.patches[selected];
-        let operators = patch.kind.operator_count();
-        let carriers = patch.carriers();
-        egui::Grid::new("instrument-operator-grid")
-            .num_columns(1 + operators)
-            .spacing([22.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("");
-                for (op, &carrier) in carriers.iter().take(operators).enumerate() {
-                    let role = if carrier { "car" } else { "mod" };
-                    ui.label(
-                        egui::RichText::new(format!("Op {} ({role})", op + 1))
-                            .color(palette.data_label)
-                            .strong(),
-                    );
+        let notes = entry_notes(entry);
+        let has_voice = algorithm::count(patch.kind) > 0;
+        if has_voice || !notes.is_empty() || !clashing.is_empty() {
+            ui.horizontal_top(|ui| {
+                if has_voice {
+                    crate::theme::silkscreen_group(ui, palette.label, "Voice", |ui| {
+                        voice_controls(ui, palette, patch, entry);
+                    });
+                    ui.add_space(PANEL_GAP);
                 }
-                ui.end_row();
-                for field in OpField::ALL {
-                    ui.label(field.name()).on_hover_text(field.description());
-                    for op in 0..operators as u8 {
-                        let field = PatchField::Op { op, field };
-                        field_widget(ui, patch, field, entry, waveform_max);
+                // Beside the voice's controls rather than over them: the room
+                // is there, and lines that come and go with the selection
+                // would shift everything under them.
+                ui.vertical(|ui| {
+                    ui.add_space(8.0);
+                    for note in notes {
+                        ui.colored_label(palette.muted, note);
                     }
-                    ui.end_row();
-                }
+                    if !clashing.is_empty() {
+                        // In the plain label ink: against the muted notes
+                        // above it that is emphasis enough, and it reads on
+                        // every case, which the selection accent does not.
+                        ui.colored_label(
+                            palette.label,
+                            crate::strings::instruments_edit_mutated(&clashing.join(", ")),
+                        );
+                    }
+                });
             });
-
-        let voice_fields: Vec<PatchField> = patch
-            .fields()
-            .into_iter()
-            .filter(|field| !matches!(field, PatchField::Op { .. }))
-            .collect();
-        if !voice_fields.is_empty() {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for field in voice_fields {
-                    ui.label(field_label(field, patch.kind))
-                        .on_hover_text(voice_field_hover(field));
-                    field_widget(ui, patch, field, entry, waveform_max);
-                    ui.add_space(12.0);
-                }
-            });
+            ui.add_space(PANEL_GAP);
         }
-        self.motion_section(ui, palette, selected, waveform_max);
+
+        // As many panels to a row as fit. A wrapping row would not do it: it
+        // cannot wrap a panel it has not yet measured.
+        let operators = patch.kind.operator_count();
+        let panel_width = 4.0 * VALUE_CELL.x + 20.0;
+        let per_row = (((ui.available_width() + PANEL_GAP) / (panel_width + PANEL_GAP)).floor()
+            as usize)
+            .clamp(1, operators);
+        for row in (0..operators).collect::<Vec<_>>().chunks(per_row) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = PANEL_GAP;
+                for &op in row {
+                    operator_panel(ui, palette, patch, op, entry, waveform_max);
+                }
+            });
+            ui.add_space(PANEL_GAP);
+        }
     }
 
-    /// What the selected instrument does after its key-on: its macro, with each
-    /// step's value editable, the software LFOs found on its notes, and how
-    /// many notes go their own way. Nothing at all for one that holds still.
-    fn motion_section(
+    /// The Macro page: the macro, each step's value a knob, then the software
+    /// LFOs found on the instrument's notes and how many notes go their own
+    /// way.
+    fn macro_page(
         &mut self,
         ui: &mut egui::Ui,
         palette: &Palette,
@@ -694,69 +800,81 @@ impl InstrumentsDialog {
         waveform_max: u8,
     ) {
         let moves = &self.motion.patches[selected];
-        if moves.is_still() {
-            return;
-        }
         let entry = &self.set.patches[selected];
-        ui.add_space(8.0);
-        crate::theme::separator_clipped(ui, palette);
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("After the key-on")
-                .color(palette.data_label)
-                .strong(),
-        )
-        .on_hover_text(crate::strings::INSTRUMENTS_MOTION_HOVER);
-
         if let Some(found) = &moves.patch_macro {
             ui.label(crate::strings::instruments_macro(
                 found.carriers,
                 entry.note_count,
                 f64::from(self.motion.tick_samples) / 44.1,
-            ));
+            ))
+            .on_hover_text(crate::strings::INSTRUMENTS_MOTION_HOVER);
+            ui.add_space(4.0);
+            let original = macro_values(moves);
             let values = &mut self.step_values[selected];
-            egui::Grid::new("instrument-macro-grid")
-                .num_columns(4)
-                .spacing([22.0, 4.0])
+            // A long macro scrolls in the page rather than growing the dialog.
+            let output = egui::ScrollArea::vertical()
+                .id_salt("instrument-macro-steps")
+                .max_height(PAGE_HEIGHT - 110.0)
                 .show(ui, |ui| {
-                    for title in ["Tick", "Time", "Field", "Value"] {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .color(palette.data_label)
-                                .strong(),
-                        );
-                    }
-                    ui.end_row();
-                    for (step, value) in found.steps.iter().zip(values.iter_mut()) {
-                        ui.label(step.tick.to_string());
-                        ui.label(format!("{} ms", self.motion.ticks_to_ms(step.tick)));
-                        ui.label(step.field.label(entry.patch.kind));
-                        // A level step is a distance from the note's own level,
-                        // either way; anything else is a value in the field's
-                        // range.
-                        let max = i16::from(match step.field {
-                            PatchField::Op {
-                                field: OpField::Waveform,
-                                ..
-                            } => waveform_max,
-                            field => field.max(),
+                    egui::Grid::new("instrument-macro-grid")
+                        .num_columns(4)
+                        .spacing([22.0, 4.0])
+                        .show(ui, |ui| {
+                            for title in ["Tick", "Time", "Field", "Value"] {
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .color(palette.data_label)
+                                        .strong(),
+                                );
+                            }
+                            ui.end_row();
+                            for (index, (step, value)) in
+                                found.steps.iter().zip(values.iter_mut()).enumerate()
+                            {
+                                ui.label(step.tick.to_string());
+                                ui.label(format!("{} ms", self.motion.ticks_to_ms(step.tick)));
+                                let field = step.field.label(entry.patch.kind);
+                                ui.label(&field);
+                                // A level step is a distance from the note's own
+                                // level, either way; anything else is a value in
+                                // the field's range.
+                                let max = i16::from(match step.field {
+                                    PatchField::Op {
+                                        field: OpField::Waveform,
+                                        ..
+                                    } => waveform_max,
+                                    field => field.max(),
+                                });
+                                let label = format!("Tick {} {field}", step.tick);
+                                let knob = ValueKnob {
+                                    caption: None,
+                                    label: &label,
+                                    range: if step.is_relative() {
+                                        -max..=max
+                                    } else {
+                                        0..=max
+                                    },
+                                    default: original[index],
+                                    format: if step.is_relative() {
+                                        |value| format!("{value:+}")
+                                    } else {
+                                        |value| value.to_string()
+                                    },
+                                    flagged: false,
+                                };
+                                pan_knob::show_value(ui, palette, value, &knob).on_hover_text(
+                                    if step.is_relative() {
+                                        crate::strings::INSTRUMENTS_MACRO_LEVEL_HOVER
+                                    } else {
+                                        crate::strings::INSTRUMENTS_MACRO_VALUE_HOVER
+                                    },
+                                );
+                                ui.end_row();
+                            }
                         });
-                        let widget = if step.is_relative() {
-                            egui::DragValue::new(value)
-                                .range(-max..=max)
-                                .custom_formatter(|v, _| format!("{v:+}"))
-                        } else {
-                            egui::DragValue::new(value).range(0..=max)
-                        };
-                        ui.add(widget.speed(0.1))
-                            .on_hover_text(if step.is_relative() {
-                                crate::strings::INSTRUMENTS_MACRO_LEVEL_HOVER
-                            } else {
-                                crate::strings::INSTRUMENTS_MACRO_VALUE_HOVER
-                            });
-                        ui.end_row();
-                    }
                 });
+            crate::theme::frame_scroll_output(ui, palette, output.inner_rect, output.content_size);
+            ui.add_space(6.0);
         }
         for lfo in &moves.lfos {
             ui.colored_label(
@@ -816,61 +934,181 @@ fn cell(row: &mut egui_extras::TableRow<'_, '_>, color: egui::Color32, text: &st
     });
 }
 
-/// The widget for one field of `patch`: a checkbox for a flag, a drag value for
-/// anything with a range.
-fn field_widget(
+/// `what`, with the note that the song changes it mid-note where it does.
+fn hover_text(what: &str, mutated: bool) -> String {
+    if mutated {
+        format!("{what}\n{}", crate::strings::INSTRUMENTS_FIELD_MUTATED)
+    } else {
+        what.to_owned()
+    }
+}
+
+/// A knob for one ranged field of `patch`, captioned `caption`. A right-click
+/// returns it to what the song plays; a field the song changes mid-note has
+/// its readout in red.
+fn field_knob(
     ui: &mut egui::Ui,
+    palette: &Palette,
     patch: &mut OplPatch,
     field: PatchField,
+    caption: &str,
+    hover: &str,
+    entry: &PatchEntry,
+) {
+    let mutated = entry.mutated_fields.contains(field);
+    let label = field.label(patch.kind);
+    let mut value = i16::from(patch.get(field));
+    let knob = ValueKnob {
+        caption: Some(caption),
+        label: &label,
+        range: 0..=i16::from(field.max()),
+        default: i16::from(entry.patch.get(field)),
+        format: |value| value.to_string(),
+        flagged: mutated,
+    };
+    let response = pan_knob::show_value(ui, palette, &mut value, &knob);
+    if response.changed() {
+        patch.set(field, value as u8);
+    }
+    response.on_hover_text(hover_text(hover, mutated));
+}
+
+/// The voice's own controls: the algorithm diagram, which is also how the
+/// connection bits are set, and operator 1's feedback.
+fn voice_controls(ui: &mut egui::Ui, palette: &Palette, patch: &mut OplPatch, entry: &PatchEntry) {
+    let mutated = (0..2).any(|which| entry.mutated_fields.contains(PatchField::Connection(which)));
+    algorithm::show(ui, palette, patch, "Algorithm", mutated).on_hover_text(hover_text(
+        crate::strings::INSTRUMENTS_ALGORITHM_HOVER,
+        mutated,
+    ));
+    field_knob(
+        ui,
+        palette,
+        patch,
+        PatchField::Feedback,
+        "FB",
+        crate::strings::INSTRUMENTS_FEEDBACK_HOVER,
+        entry,
+    );
+}
+
+/// One operator as a panel: its envelope over the four knobs that shape it,
+/// then level, multiplier, key scaling and the waveform, then its switches.
+fn operator_panel(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    patch: &mut OplPatch,
+    op: usize,
     entry: &PatchEntry,
     waveform_max: u8,
 ) {
-    let is_waveform = matches!(
+    let role = if patch.carriers()[op] {
+        "Carrier"
+    } else {
+        "Modulator"
+    };
+    let at = |field: OpField| PatchField::Op {
+        op: op as u8,
         field,
-        PatchField::Op {
-            field: OpField::Waveform,
-            ..
-        }
-    );
-    let max = if is_waveform {
-        waveform_max
-    } else {
-        field.max()
     };
-    let mut value = patch.get(field);
-    let response = if max == 1 {
-        let mut on = value == 1;
-        let response = ui.checkbox(&mut on, "");
-        value = u8::from(on);
-        response
-    } else {
-        ui.add(egui::DragValue::new(&mut value).range(0..=max).speed(0.1))
-    };
-    if response.changed() {
-        patch.set(field, value.min(max));
-    }
-    let mut hover = Vec::new();
-    if is_waveform {
-        hover.push(WAVEFORM_NAMES[usize::from(patch.get(field) & 0x07)].to_owned());
-    }
-    if entry.mutated_fields.contains(field) {
-        hover.push(crate::strings::INSTRUMENTS_FIELD_MUTATED.to_owned());
-    }
-    if !hover.is_empty() {
-        response.on_hover_text(hover.join("\n"));
-    }
+    crate::theme::silkscreen_group(ui, palette.label, &format!("{} {role}", op + 1), |ui| {
+        ui.vertical(|ui| {
+            // The rows are exactly four knob cells wide, so the envelope sits
+            // square over them.
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 4.0);
+            let shape = Envelope {
+                attack: patch.get(at(OpField::Attack)),
+                decay: patch.get(at(OpField::Decay)),
+                sustain_level: patch.get(at(OpField::SustainLevel)),
+                release: patch.get(at(OpField::Release)),
+                sustained: patch.get(at(OpField::Sustain)) == 1,
+                level: patch.get(at(OpField::Level)),
+            };
+            envelope::show(
+                ui,
+                palette,
+                shape,
+                egui::vec2(4.0 * VALUE_CELL.x, ENVELOPE_HEIGHT),
+                &format!("Envelope (operator {})", op + 1),
+            )
+            .on_hover_text(crate::strings::INSTRUMENTS_ENVELOPE_HOVER);
+
+            ui.horizontal(|ui| {
+                for (field, caption) in [
+                    (OpField::Attack, "A"),
+                    (OpField::Decay, "D"),
+                    (OpField::SustainLevel, "S"),
+                    (OpField::Release, "R"),
+                ] {
+                    let hover = crate::strings::instruments_field_hover(field);
+                    field_knob(ui, palette, patch, at(field), caption, hover, entry);
+                }
+            });
+            ui.horizontal(|ui| {
+                for (field, caption) in [
+                    (OpField::Level, "Level"),
+                    (OpField::Multiplier, "Mult"),
+                    (OpField::KeyScaleLevel, "KSL"),
+                ] {
+                    let hover = crate::strings::instruments_field_hover(field);
+                    field_knob(ui, palette, patch, at(field), caption, hover, entry);
+                }
+                let field = at(OpField::Waveform);
+                let mutated = entry.mutated_fields.contains(field);
+                let mut value = patch.get(field).min(waveform_max);
+                let response = wave_select::show(
+                    ui,
+                    palette,
+                    &mut value,
+                    waveform_max,
+                    "Wave",
+                    &field.label(patch.kind),
+                    mutated,
+                );
+                if response.changed() {
+                    patch.set(field, value);
+                }
+                response.on_hover_text(hover_text(
+                    WAVEFORM_NAMES[usize::from(patch.get(field) & 0x07)],
+                    mutated,
+                ));
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SWITCH_GAP;
+                for (field, text) in [
+                    (OpField::Tremolo, "Trem"),
+                    (OpField::Vibrato, "Vib"),
+                    (OpField::Sustain, "Sus"),
+                    (OpField::Ksr, "KSR"),
+                ] {
+                    let mutated = entry.mutated_fields.contains(at(field));
+                    let mut on = patch.get(at(field)) == 1;
+                    let response = bevel::toggle_sized(ui, palette, &mut on, text, SWITCH_SIZE);
+                    if response.changed() {
+                        patch.set(at(field), u8::from(on));
+                    }
+                    if mutated {
+                        // The switches have no readout to ink; a rule along
+                        // the pad's foot says the same thing.
+                        ui.painter().hline(
+                            response.rect.shrink(3.0).x_range(),
+                            response.rect.bottom() - 2.5,
+                            egui::Stroke::new(2.0, palette.meter_high),
+                        );
+                    }
+                    response.on_hover_text(hover_text(
+                        crate::strings::instruments_field_hover(field),
+                        mutated,
+                    ));
+                }
+            });
+        });
+    });
 }
 
-/// How a field is named outside the grid, where its operator is not a column.
+/// How a field is named outside its panel, where its operator is not a column.
 fn field_label(field: PatchField, kind: PatchKind) -> String {
     field.label(kind)
-}
-
-fn voice_field_hover(field: PatchField) -> &'static str {
-    match field {
-        PatchField::Feedback => crate::strings::INSTRUMENTS_FEEDBACK_HOVER,
-        _ => crate::strings::INSTRUMENTS_CONNECTION_HOVER,
-    }
 }
 
 /// What is worth saying about an instrument beyond its numbers, a line each.
@@ -1196,6 +1434,22 @@ mod tests {
         // Setting it back leaves nothing to apply.
         dialog.set_macro_step(1, 6);
         assert!(dialog.macro_edits().is_empty());
+    }
+
+    #[test]
+    fn the_macro_page_shows_only_for_an_instrument_that_moves() {
+        let mut dialog = InstrumentsDialog::new(fixture_set(), "instruments.vgm", false);
+        dialog.view.page = InstrumentPage::Macro;
+        // The pad is keyed once and never touched again: there is no page.
+        dialog.select(1);
+        assert_eq!(dialog.page(), InstrumentPage::Operators);
+        // The choice is kept for the next instrument that has one.
+        assert_eq!(dialog.view().page, InstrumentPage::Macro);
+
+        let mut moving = macro_dialog();
+        assert_eq!(moving.page(), InstrumentPage::Operators, "the first tab");
+        moving.view.page = InstrumentPage::Macro;
+        assert_eq!(moving.page(), InstrumentPage::Macro);
     }
 
     #[test]

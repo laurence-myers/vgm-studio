@@ -811,9 +811,31 @@ pub(crate) const INSTRUMENTS_MASKED_WAVEFORM: &str =
     "The chip's mode masked the waveform the song asked for; shown as heard.";
 pub(crate) const INSTRUMENTS_ASSUMED_DEFAULTS: &str =
     "Some registers were never written; they read as zero.";
-pub(crate) const INSTRUMENTS_FEEDBACK_HOVER: &str = "How much operator 1 modulates itself.";
-pub(crate) const INSTRUMENTS_CONNECTION_HOVER: &str =
-    "Off: each operator modulates the next. On: they sound side by side.";
+pub(crate) const INSTRUMENTS_FEEDBACK_HOVER: &str =
+    "Feedback: how much operator 1 modulates itself.";
+pub(crate) const INSTRUMENTS_ALGORITHM_HOVER: &str = "How the operators are wired. Each row is a chain, each operator modulating the next; \
+     the lit ones are heard. Click for the next, right-click for the one before.";
+pub(crate) const INSTRUMENTS_ENVELOPE_HOVER: &str =
+    "The envelope the knobs below make. The dotted line is the key-off.";
+
+/// What one knob or switch of an operator's panel does, for its hover.
+pub(crate) fn instruments_field_hover(field: vgms_core::opl_patch::OpField) -> &'static str {
+    use vgms_core::opl_patch::OpField;
+    match field {
+        OpField::Tremolo => "Tremolo: the chip's own, a slow swell in volume.",
+        OpField::Vibrato => "Vibrato: the chip's own, a slow waver in pitch.",
+        OpField::Sustain => "Sustain: hold at the sustain level while the key is down.",
+        OpField::Ksr => "Key scale rate: a shorter envelope the higher the note.",
+        OpField::Multiplier => "Frequency multiplier. 0 is half the note's pitch.",
+        OpField::KeyScaleLevel => "Key scale level: quieter the higher the note.",
+        OpField::Level => "Output level. 0 is loudest; each step is 0.75 dB quieter.",
+        OpField::Attack => "Attack rate. 15 is instant; 0 never sounds.",
+        OpField::Decay => "Decay rate, down to the sustain level. 0 holds the peak.",
+        OpField::SustainLevel => "Sustain level. 0 is the peak; each step is 3 dB quieter.",
+        OpField::Release => "Release rate, after the key-off. 0 rings on.",
+        OpField::Waveform => "Waveform.",
+    }
+}
 pub(crate) const INSTRUMENTS_AUDITION_HOVER: &str =
     "Play one note, as edited, at the pitch the song plays it.";
 pub(crate) const INSTRUMENTS_RESET_HOVER: &str = "Undo this instrument's edits.";
