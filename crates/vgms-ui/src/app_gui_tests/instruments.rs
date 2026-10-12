@@ -1278,8 +1278,8 @@ fn frames(seconds: f32) -> usize {
     (seconds * 4.0).ceil() as usize
 }
 
-/// A keyboard put down gives the output back: one key press must not hold the
-/// device open, rendering silence, for as long as the dialog stays up.
+/// A keyboard put down gives the output back: one key press must not keep the
+/// stream playing, rendering silence, for as long as the dialog stays up.
 #[test]
 fn a_keyboard_left_alone_gives_the_output_back() {
     let (mut harness, handles) = harness_with_vgm(&instruments_vgm());

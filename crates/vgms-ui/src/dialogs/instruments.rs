@@ -281,8 +281,10 @@ impl InstrumentsDialog {
             return;
         }
         let base = keyboard_base(self.view.octave);
-        // What happened, in the order it happened: a key struck and let go
-        // within one frame is still a note.
+        // What happened, in the order it happened, so that a key struck and
+        // let go within one frame ends the frame let go and not held. (It is
+        // not a note anyone hears: its two bursts reach the chip together,
+        // or a buffer apart at most.)
         let mut happened: Vec<KeyboardEvent> = Vec::new();
         ctx.input(|input| {
             for event in &input.events {

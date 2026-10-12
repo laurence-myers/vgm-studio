@@ -13,7 +13,12 @@ use super::*;
 
 /// How long a keyboard session outlasts its last note, in seconds: long enough
 /// for a release to ring out and for a player to draw breath, short enough
-/// that a keyboard put down is not an audio device held open.
+/// that a keyboard put down does not go on rendering a silent chip, and
+/// keeping the output from the song, for as long as the dialog stays up.
+///
+/// What ends is the playing. The session's end pauses and rewinds the stream,
+/// as Stop does; the device, the worklet node or the serial port stays open
+/// behind it, as after any Stop.
 const KEYBOARD_LINGER_SECS: f64 = 10.0;
 
 /// The Instruments dialog's keyboard, while it has the audio output.
