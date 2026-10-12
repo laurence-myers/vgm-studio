@@ -176,8 +176,8 @@ impl VgmStudioApp {
             .map_err(|error| error.to_string())
             .and_then(|instrument| dialog.replace_selected(&instrument));
         match loaded {
-            Ok(()) => {
-                self.status = crate::strings::app_status_instrument_loaded(&file.name);
+            Ok(masked) => {
+                self.status = crate::strings::app_status_instrument_loaded(&file.name, masked);
             }
             Err(message) => self.alerts.push_back(Alert::new(
                 crate::strings::APP_ERR_OPEN_FILE_TITLE,

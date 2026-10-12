@@ -942,8 +942,17 @@ pub(crate) fn app_instruments_applied_caveats(
     }
     lines.join("\n\n")
 }
-pub(crate) fn app_status_instrument_loaded(name: &str) -> String {
-    format!("Loaded {name} over the selected instrument.")
+/// `masked`: the file asked for a waveform the song's chip does not have, and
+/// what was loaded is what that chip makes of it.
+pub(crate) fn app_status_instrument_loaded(name: &str, masked: bool) -> String {
+    if masked {
+        format!(
+            "Loaded {name} over the selected instrument. \
+             It uses a waveform this chip lacks; the one the chip plays instead is shown."
+        )
+    } else {
+        format!("Loaded {name} over the selected instrument.")
+    }
 }
 pub(crate) fn app_instrument_not_loaded(name: &str, why: &str) -> String {
     format!("{name} was not loaded.\n\n{why}")

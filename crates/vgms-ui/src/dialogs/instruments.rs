@@ -27,7 +27,7 @@ use vgms_core::opl_patch::macros::{self, MotionSet, PatchMotion};
 use vgms_core::opl_patch::rewrite::MacroEdit;
 use vgms_core::opl_patch::wopl::{self, WoplInstrument};
 use vgms_core::opl_patch::{
-    OpField, OplPatch, PatchEntry, PatchField, PatchId, PatchKind, PatchSet, WAVEFORM_NAMES,
+    OpField, OplPatch, PatchEntry, PatchField, PatchId, PatchSet, WAVEFORM_NAMES,
 };
 
 use crate::action::{Action, EditAction, FileAction, PlaybackAction};
@@ -497,11 +497,11 @@ impl InstrumentsDialog {
     /// # Errors
     /// If the file's instrument is a different kind of voice from the selected
     /// one: a rewrite cannot turn a two-operator note into a four-operator one.
-    pub fn replace_selected(&mut self, instrument: &WoplInstrument) -> Result<(), String> {
+    pub fn replace_selected(&mut self, instrument: &WoplInstrument) -> Result<bool, String> {
         let Some(current) = self.patches.get(self.selected) else {
             return Err(crate::strings::INSTRUMENTS_NONE.to_owned());
         };
-        let Some(patch) = instrument.patch() else {
+        let Some(mut patch) = instrument.patch() else {
             return Err(crate::strings::instruments_wrong_kind(
                 "blank",
                 current.kind.name(),
@@ -513,11 +513,38 @@ impl InstrumentsDialog {
                 current.kind.name(),
             ));
         }
+        // An OPLI is an OPL3 instrument; a YM3812 keeps only two bits of its
+        // waveform. Taken now rather than left for the rewrite to mask when the
+        // edit is applied, so that what the selector shows, what the audition
+        // plays and what the song gets are one waveform and not three.
+        let limit = self.waveform_max();
+        let mut masked = false;
+        for op in 0..patch.kind.operator_count() as u8 {
+            let field = PatchField::Op {
+                op,
+                field: OpField::Waveform,
+            };
+            let asked = patch.get(field);
+            if asked > limit {
+                patch.set(field, asked & limit);
+                masked = true;
+            }
+        }
         self.patches[self.selected] = patch;
         if !instrument.name.trim().is_empty() {
             self.names[self.selected] = instrument.name.clone();
         }
-        Ok(())
+        Ok(masked)
+    }
+
+    /// The highest waveform the song's chip has: a YM3812 has four, and only a
+    /// YMF262 all eight. Also the mask the chip puts on one it is asked for.
+    fn waveform_max(&self) -> u8 {
+        if self.set.opl_type == OplType::Opl3 {
+            7
+        } else {
+            3
+        }
     }
 
     /// Asks the app to rewrite the song with every edit made here.
@@ -551,15 +578,26 @@ impl InstrumentsDialog {
     /// Whether instrument `index` has been changed from what was extracted: its
     /// registers, or a step of its macro.
     fn is_edited(&self, index: usize) -> bool {
-        self.set
+        let registers = self
+            .set
             .patches
             .get(index)
-            .is_some_and(|entry| entry.patch != self.patches[index])
-            || self
-                .motion
-                .patches
-                .get(index)
-                .is_some_and(|moves| macro_values(moves) != self.step_values[index])
+            .is_some_and(|entry| entry.patch != self.patches[index]);
+        // Compared step by step rather than through `macro_values`: the table
+        // asks this of every row on every frame.
+        let steps = self
+            .motion
+            .patches
+            .get(index)
+            .and_then(|moves| moves.patch_macro.as_ref())
+            .is_some_and(|found| {
+                found
+                    .steps
+                    .iter()
+                    .map(|step| step.value)
+                    .ne(self.step_values[index].iter().copied())
+            });
+        registers || steps
     }
 
     /// Selects an instrument, as a click on its row does.
@@ -817,11 +855,16 @@ impl InstrumentsDialog {
             .fill(palette.data_bg)
             .inner_margin(egui::Margin::same(4));
 
+        // Which rows have changes waiting to be applied -- to their registers
+        // or to a step of their macro. Worked out here because the row closures
+        // cannot ask `self`: they hold `selected` mutably.
+        let edited: Vec<bool> = (0..self.patches.len())
+            .map(|index| self.is_edited(index))
+            .collect();
         // Disjoint borrows, so the row closures can read the set and the names
         // while taking `selected` mutably.
         let set = &self.set;
         let names = &self.names;
-        let patches = &self.patches;
         let selected = &mut self.selected;
         frame.show(ui, |ui| {
             ui.style_mut().interaction.selectable_labels = false;
@@ -860,8 +903,7 @@ impl InstrumentsDialog {
                                     cell(&mut row, palette.muted, &format!("{}", index + 1));
                                     // An asterisk marks a working copy that no
                                     // longer matches the song.
-                                    let edited = entry.patch != patches[index];
-                                    let name = if edited {
+                                    let name = if edited[index] {
                                         format!("{} *", names[index])
                                     } else {
                                         names[index].clone()
@@ -970,12 +1012,7 @@ impl InstrumentsDialog {
         });
         ui.add_space(6.0);
 
-        // A YM3812 has four waveforms; only a YMF262 has all eight.
-        let waveform_max = if self.set.opl_type == OplType::Opl3 {
-            7
-        } else {
-            3
-        };
+        let waveform_max = self.waveform_max();
         ui.vertical(|ui| {
             ui.set_min_height(PAGE_HEIGHT);
             match page {
@@ -1044,7 +1081,7 @@ impl InstrumentsDialog {
             .mutated_fields
             .iter()
             .filter(|&field| patch.get(field) != entry.patch.get(field))
-            .map(|field| field_label(field, entry.patch.kind))
+            .map(|field| field.label(entry.patch.kind))
             .collect();
         let notes = entry_notes(entry);
         let has_voice = algorithm::count(patch.kind) > 0;
@@ -1413,11 +1450,6 @@ fn operator_panel(
     });
 }
 
-/// How a field is named outside its panel, where its operator is not a column.
-fn field_label(field: PatchField, kind: PatchKind) -> String {
-    field.label(kind)
-}
-
 /// What is worth saying about an instrument beyond its numbers, a line each.
 fn entry_notes(entry: &PatchEntry) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1425,7 +1457,7 @@ fn entry_notes(entry: &PatchEntry) -> Vec<String> {
         let fields: Vec<String> = entry
             .mutated_fields
             .iter()
-            .map(|field| field_label(field, entry.patch.kind))
+            .map(|field| field.label(entry.patch.kind))
             .collect();
         notes.push(crate::strings::instruments_mutated(
             entry.mutated_notes,
@@ -1478,7 +1510,7 @@ fn channel_list(mask: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vgms_core::opl_patch::{DrumKind, ExtractOptions, extract_vgm};
+    use vgms_core::opl_patch::{DrumKind, ExtractOptions, PatchKind, extract_vgm};
 
     fn fixture_set() -> Arc<PatchSet> {
         let file = crate::test_song::instruments_vgm();
@@ -1791,6 +1823,41 @@ mod tests {
         assert!(error.contains("4-op"), "{error}");
         assert_eq!(dialog.patch(0), Some(&patch), "the slot is left as it was");
         assert!(dialog.replace_selected(&WoplInstrument::blank()).is_err());
+    }
+
+    /// An OPLI file is an OPL3 instrument and may ask for a waveform a YM3812
+    /// does not have. What the dialog then holds must be what the song's chip
+    /// would make of it -- which is what applying it writes -- so that the
+    /// selector, the audition and the song all agree.
+    #[test]
+    fn replacing_into_an_opl2_song_keeps_to_the_waveforms_its_chip_has() {
+        let mut dialog = macro_dialog();
+        let waveform = PatchField::Op {
+            op: 1,
+            field: OpField::Waveform,
+        };
+        let mut wide = *dialog.patch(0).unwrap();
+        wide.set(waveform, 5);
+        let instrument = WoplInstrument::from_patch("Wide", &wide);
+        assert_eq!(
+            instrument.patch().unwrap().get(waveform),
+            5,
+            "the file itself carries it"
+        );
+
+        let masked = dialog.replace_selected(&instrument).unwrap();
+        assert_eq!(dialog.patch(0).unwrap().get(waveform), 1, "5 on a YM3812");
+        assert!(masked, "and the caller is told");
+
+        // A YMF262 song has all eight, and nothing to change.
+        let mut dialog = InstrumentsDialog::new(fixture_set(), "instruments.vgm", false);
+        let mut wide = *dialog.patch(0).unwrap();
+        wide.set(waveform, 5);
+        let masked = dialog
+            .replace_selected(&WoplInstrument::from_patch("Wide", &wide))
+            .unwrap();
+        assert_eq!(dialog.patch(0).unwrap().get(waveform), 5);
+        assert!(!masked);
     }
 
     #[test]

@@ -690,6 +690,24 @@ fn applying_a_macro_edit_rewrites_the_step_on_every_note_that_makes_it() {
     assert_eq!(harness.state().editor.vgm().unwrap(), &original);
 }
 
+/// The list marks an instrument with unapplied changes, and a change to its
+/// macro is one: Reset and Apply already count it.
+#[test]
+fn a_macro_edit_marks_its_instrument_in_the_list() {
+    let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
+    open_instruments(&mut harness);
+    assert!(harness.query_by_label("Ins 001 *").is_none());
+    harness
+        .state_mut()
+        .dialogs
+        .instruments
+        .as_mut()
+        .unwrap()
+        .set_macro_step(0, -4);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Ins 001 *").is_some());
+}
+
 #[test]
 fn reset_puts_a_macro_back_too() {
     let (mut harness, _handles) = harness_with_vgm(&crate::test_song::macro_vgm());
