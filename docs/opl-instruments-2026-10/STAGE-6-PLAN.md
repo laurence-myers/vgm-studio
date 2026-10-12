@@ -1,8 +1,9 @@
 # OPL instruments, stage 6: macros and software LFOs
 
-Status: **in progress** (2026-10-12). Stages 1-4 shipped on branch
-`opl-instruments-2026-10` (`0c3055f..32c4318`); stage 5 (DX7) was cut by the
-owner. This is the detail the original plan left as a sketch.
+Status: **done** (2026-10-12, `1904301..b8e4476` on branch
+`opl-instruments-2026-10`). Stages 1-4 shipped before it (`0c3055f..32c4318`);
+stage 5 (DX7) was cut by the owner. This is the detail the original plan left
+as a sketch, with what building it changed noted under [Outcome](#outcome).
 
 ## What it is for
 
@@ -102,3 +103,27 @@ instrument -- software vibrato and tremolo -- so they stop reading as noise.
   pass).
 - `.fui`: a hand-assembled golden for a two-operator patch; operator order for
   four; a macro's block resampled to 60 Hz.
+
+## Outcome
+
+Built as planned, with one change to decision 1 and two things left open.
+
+- **A macro step must be made by notes that carry the macro.** The consensus
+  is taken step by step, so on real rips it agreed on steps no one note made
+  together -- two long notes that match at one tick and differ at the next --
+  leaving a "macro" carried only by notes too short to reach its first step.
+  The corpus round trip found it (editing such a macro rewrote nothing). A step
+  now needs two carrying notes that make it, applied until it settles
+  (`f4bda51`).
+- **Corpus** (`crates/vgms-app/tests/instrument_corpus.rs`, 4541 OPL-only
+  rips): 666 have at least one macro (1637 macros), 1053 a software vibrato,
+  159 a software tremolo. A macro step was edited and edited back on 223 of
+  them: notes intact on every one, stream restored exactly wherever nothing was
+  clamped.
+- **Open: the `.fui` has not been loaded in Furnace.** The bytes follow
+  Furnace's writer and are pinned by hand-assembled goldens, but nobody has
+  opened one in the tracker. The rhythm-drum layout in particular is a guess.
+- **Open: macro shape is not editable** (decision 6 stands): values only.
+- A field a macro steps still shows in the table's "!" as something the song
+  changes mid-note, and editing that field in the grid still warns. Both are
+  true, but once the change is a macro the warning could say so instead.

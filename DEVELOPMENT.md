@@ -73,6 +73,7 @@ cargo run -p vgms-app -- volume --boost 2 a.vgm  # set the header volume boost (
 cargo run -p vgms-app -- replaygain packdir/     # level a folder of VGMs as one album
 cargo run -p vgms-app -- instruments song.vgm    # list the OPL instruments a song plays
 cargo run -p vgms-app -- instruments song.vgm --export out/   # ...and save them as a .wopl bank
+cargo run -p vgms-app -- instruments song.vgm --export out/ --format fui   # ...or for Furnace, macros included
 cargo run -p vgms-app -- retrowave-probe         # find and test a RetroWave board
 ```
 
