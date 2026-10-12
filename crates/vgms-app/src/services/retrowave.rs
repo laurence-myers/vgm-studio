@@ -13,7 +13,8 @@ use vgms_core::config::{AudioConfig, OutputBackend};
 use vgms_core::{OplType, VgmFile};
 use vgms_retrowave::{Device, RetroWaveAudio};
 use vgms_synth::{
-    AudioSource, ChipMuting, ChipPanning, ChipTrims, LoopConfig, Muting, Panning, Position,
+    AudioSource, ChipMuting, ChipPanning, ChipTrims, LiveWrite, LoopConfig, Muting, Panning,
+    Position,
 };
 use vgms_ui::{AudioService, platform::HardwarePortInfo};
 
@@ -215,6 +216,18 @@ impl AudioService for RetroWaveAudioService {
         }
     }
 
+    /// Forwarded while playing: the board is an OPL3, which is exactly what a
+    /// hand-keyed OPL note is written for. Not kept for the next
+    /// [`play`](Self::play), unlike the controls above -- a note is an event,
+    /// not a setting.
+    fn write_live(&mut self, writes: &[LiveWrite]) {
+        if self.playing
+            && let Some(audio) = &mut self.audio
+        {
+            audio.write_live(writes.to_vec());
+        }
+    }
+
     fn is_playing(&self) -> bool {
         self.playing
             && self
@@ -391,6 +404,11 @@ impl AudioService for SwitchingAudioService {
         self.active_mut().set_loop(config);
     }
 
+    /// Forwarded like the chip mutes, and required for the same reason.
+    fn write_live(&mut self, writes: &[LiveWrite]) {
+        self.active_mut().write_live(writes);
+    }
+
     fn is_playing(&self) -> bool {
         self.active().is_playing()
     }
@@ -511,6 +529,22 @@ mod tests {
                 .percent_for(ChipKind::Ym2612, 0),
             40,
             "and so must a per-chip trim"
+        );
+
+        let note = LiveWrite {
+            target: vgms_core::vgm::stream::ChipTarget {
+                kind: ChipKind::Ymf262,
+                instance: 0,
+                port: 0,
+            },
+            addr: 0xB0,
+            data: 0x31,
+        };
+        service.write_live(&[note]);
+        assert_eq!(
+            service.native.last_live_writes(),
+            [note],
+            "and a note keyed by hand"
         );
     }
 

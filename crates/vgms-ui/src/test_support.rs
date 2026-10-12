@@ -250,6 +250,10 @@ pub(crate) struct AudioLog {
     pub boosts: Vec<f32>,
     /// Every loop region pushed at the service, `None` for "stop looping".
     pub loops: Vec<Option<vgms_synth::LoopConfig>>,
+    /// Every live register write, in order, for the Instruments dialog's
+    /// keyboard. Recorded playing or not; a real backend drops them unless it
+    /// is playing, and the tests that care check `playing` beside this.
+    pub live_writes: Vec<vgms_synth::LiveWrite>,
     /// Toggled by `play`/`pause`; also directly settable by a test.
     pub playing: bool,
     /// Read by `is_finished`; a test sets it to exercise end-of-song handling.
@@ -358,6 +362,10 @@ impl AudioService for FakeAudioService {
 
     fn set_loop(&mut self, config: Option<vgms_synth::LoopConfig>) {
         self.0.borrow_mut().loops.push(config);
+    }
+
+    fn write_live(&mut self, writes: &[vgms_synth::LiveWrite]) {
+        self.0.borrow_mut().live_writes.extend_from_slice(writes);
     }
 
     fn is_playing(&self) -> bool {

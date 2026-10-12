@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use vgms_core::config::AudioConfig;
 use vgms_pack_archive::PackArchive;
 use vgms_synth::{
-    AudioSource, ChipMuting, ChipPanning, ChipTrims, LoopConfig, Muting, Panning, Position,
+    AudioSource, ChipMuting, ChipPanning, ChipTrims, LiveWrite, LoopConfig, Muting, Panning,
+    Position,
 };
 
 pub use vgms_core::config::ConfigStore;
@@ -495,6 +496,18 @@ pub trait AudioService {
     /// empty or reaches past the song is ignored by the engine, so playback
     /// simply does not loop.
     fn set_loop(&mut self, config: Option<LoopConfig>);
+
+    /// Writes chip registers now, in order, wherever playback has got to --
+    /// how the Instruments dialog's keyboard keys a note into a stream that
+    /// has no row for it.
+    ///
+    /// Only while playing: a backend that is paused or holds nothing drops
+    /// them, since a note keyed into silence is not owed later. Nothing is
+    /// remembered across a seek, a rewind or a load.
+    ///
+    /// Required, for the reason on [`set_chip_muting`](Self::set_chip_muting):
+    /// defaulted, a forwarding wrapper would swallow every note in silence.
+    fn write_live(&mut self, writes: &[LiveWrite]);
 
     fn is_playing(&self) -> bool;
 

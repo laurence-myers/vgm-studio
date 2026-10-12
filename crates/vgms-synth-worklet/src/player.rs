@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use vgms_core::OplType;
 use vgms_core::vgm::ChipKind;
+use vgms_core::vgm::stream::ChipTarget;
 use vgms_synth::resample::ResampleMode;
-use vgms_synth::vgm_engine::VgmEngine;
+use vgms_synth::vgm_engine::{LiveWrite, VgmEngine};
 use vgms_synth::{
     AudioSource, BoostLimiter, ChipMuting, ChipPanning, ChipTrims, CoreRegistry, LoopConfig,
     LoopCount, Muting, Panning, Position, opl_chip_muting, opl_chip_panning,
@@ -172,6 +173,11 @@ pub(crate) fn set_chip_pan(kind: ChipKind, instance: u8, pans: Vec<i16>) {
 pub(crate) fn set_chip_trim(kind: ChipKind, instance: u8, percent: u8) {
     with_player((), |player| player.set_chip_trim(kind, instance, percent));
 }
+/// Writes registers of one chip instance now, in order: each of `writes` is a
+/// `(port, addr, data)`. A note keyed by hand, wherever the song has got to.
+pub(crate) fn write_live(kind: ChipKind, instance: u8, writes: &[(u8, u16, u16)]) {
+    with_player((), |player| player.write_live(kind, instance, writes));
+}
 pub(crate) fn position_frames() -> f64 {
     with_player(0.0, |player| {
         player.engine.position().frames_rendered as f64
@@ -291,6 +297,20 @@ impl WebPlayer {
     fn set_chip_trim(&mut self, kind: ChipKind, instance: u8, percent: u8) {
         self.chip_trims.set(kind, instance, percent);
         self.engine.set_chip_trims(self.chip_trims.clone());
+    }
+
+    fn write_live(&mut self, kind: ChipKind, instance: u8, writes: &[(u8, u16, u16)]) {
+        for &(port, addr, data) in writes {
+            self.engine.write_live(LiveWrite {
+                target: ChipTarget {
+                    kind,
+                    instance,
+                    port,
+                },
+                addr,
+                data,
+            });
+        }
     }
 
     /// The loudest post-limiter peak on `channel` (0 = left, else right) since the
@@ -428,6 +448,11 @@ impl Engine {
         // chip kind and an OPL document's projection carries the projected chip's
         // kind, so the OPL device's trim reaches its voice here too.
         self.inner.set_trims(trims);
+    }
+
+    fn write_live(&mut self, write: LiveWrite) {
+        // On both arms, as the native engine does: the write names its chip.
+        self.inner.write_live(write);
     }
 }
 

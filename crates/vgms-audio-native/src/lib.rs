@@ -29,8 +29,8 @@ use vgms_core::OplType;
 use vgms_core::config::AudioConfig;
 use vgms_synth::vgm_engine::VgmEngine;
 use vgms_synth::{
-    AudioSource, BoostLimiter, ChipMuting, ChipPanning, ChipTrims, LoopConfig, Muting, Panning,
-    Position, opl_chip_muting, opl_chip_panning,
+    AudioSource, BoostLimiter, ChipMuting, ChipPanning, ChipTrims, LiveWrite, LoopConfig, Muting,
+    Panning, Position, opl_chip_muting, opl_chip_panning,
 };
 
 /// What can go wrong opening or driving the audio device.
@@ -69,6 +69,10 @@ enum Command {
     SetBoost(f32),
     SetLoop(Option<LoopConfig>),
     Rewind,
+    /// Register writes to make now, in order: a note keyed by hand. One
+    /// command per burst rather than one per write, so a chord's worth of
+    /// operator loads cannot fill the queue between two callbacks.
+    WriteLive(Vec<LiveWrite>),
 }
 
 /// Playback state the audio callback publishes for the UI thread to poll.
@@ -336,6 +340,16 @@ impl NativeAudio {
         self.send(Command::SetLoop(config));
     }
 
+    /// Writes chip registers now, in order, wherever the stream has got to.
+    ///
+    /// They land at the top of the next callback -- a buffer's latency, which
+    /// is what a key press has anyway. See [`VgmEngine::write_live`].
+    pub fn write_live(&mut self, writes: Vec<LiveWrite>) {
+        if !writes.is_empty() {
+            self.send(Command::WriteLive(writes));
+        }
+    }
+
     /// The rate the stream actually renders at: `config.frequency` if the
     /// device supported it, otherwise the device's default rate.
     #[must_use]
@@ -482,6 +496,14 @@ impl Engine {
         self.inner.set_loop(config);
     }
 
+    fn write_live(&mut self, writes: &[LiveWrite]) {
+        // On both arms: a live write names its chip itself, so there is no
+        // vocabulary to translate and none to gate against.
+        for &write in writes {
+            self.inner.write_live(write);
+        }
+    }
+
     fn position(&self) -> Position {
         self.inner.position()
     }
@@ -529,6 +551,7 @@ where
                     Command::SetBoost(boost) => limiter.set_boost(boost),
                     Command::SetLoop(config) => engine.set_loop(config),
                     Command::Rewind => engine.rewind(),
+                    Command::WriteLive(writes) => engine.write_live(&writes),
                 }
             }
 
@@ -778,6 +801,57 @@ mod tests {
         assert!(
             out.iter().all(|&s| s == 0),
             "a 0% trim reached the voice on the VGM arm"
+        );
+    }
+
+    /// A live write names its own chip, so it is forwarded on either arm --
+    /// observed at the core, after the stream's own write.
+    #[test]
+    fn the_engine_forwards_live_writes_to_the_chip_they_name() {
+        let writes: Arc<Mutex<Vec<(u8, u16, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct Tap(Arc<Mutex<Vec<(u8, u16, u16)>>>);
+        impl ChipCore for Tap {
+            fn reset(&mut self, _clock: u32, _variant: bool) {}
+            fn native_rate(&self) -> u32 {
+                44_100
+            }
+            fn write(&mut self, port: u8, addr: u16, data: u16) {
+                self.0
+                    .lock()
+                    .expect("not poisoned")
+                    .push((port, addr, data));
+            }
+            fn render(&mut self, out: &mut [i32]) {
+                out.fill(0);
+            }
+        }
+
+        let writes_for_factory = Arc::clone(&writes);
+        let engine = VgmEngine::with_cores(sn_vgm(), 44_100, move |_| {
+            Some(Box::new(Tap(Arc::clone(&writes_for_factory))))
+        });
+        let mut engine = Engine {
+            inner: Box::new(engine),
+            opl: None,
+        };
+        let mut out = vec![0i16; 64];
+        engine.render(&mut out);
+
+        let write = |data| LiveWrite {
+            target: vgms_core::vgm::stream::ChipTarget {
+                kind: ChipKind::Sn76489,
+                instance: 0,
+                port: 0,
+            },
+            addr: 0,
+            data,
+        };
+        engine.write_live(&[write(0x8E), write(0x0F)]);
+        assert_eq!(
+            *writes.lock().expect("not poisoned"),
+            [(0, 0, 0x9F), (0, 0, 0x8E), (0, 0, 0x0F)],
+            "the song's write, then the two made by hand, in order"
         );
     }
 

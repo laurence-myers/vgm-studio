@@ -66,7 +66,7 @@ pub use registry::{
 pub use split::{SplitData, SplitFormat, SplitOutput, VgmSplitOptions, split_vgm_cancellable};
 #[cfg(not(target_arch = "wasm32"))]
 pub use verify::{Verdict, VerifyOptions, renders_identically};
-pub use vgm_engine::VgmEngine;
+pub use vgm_engine::{LiveWrite, VgmEngine};
 pub use wav::{
     VgmRenderMix, render_vgm_wav, render_vgm_wav_cancellable, render_vgm_wav_mixed_cancellable,
 };

@@ -27,8 +27,8 @@ use std::{
 
 use vgms_core::{OplType, VgmFile};
 use vgms_synth::{
-    ChipMuting, ChipPanning, LoopConfig, Muting, NATIVE_SAMPLE_RATE, Panning, Position, VgmEngine,
-    opl::OplChip, opl_chip_muting, opl_chip_panning, opl_hardware_core,
+    ChipMuting, ChipPanning, LiveWrite, LoopConfig, Muting, NATIVE_SAMPLE_RATE, Panning, Position,
+    VgmEngine, opl::OplChip, opl_chip_muting, opl_chip_panning, opl_hardware_core,
 };
 
 use crate::{chip::SerialOpl3Chip, device::Device};
@@ -151,6 +151,8 @@ enum Command {
     SetPanning(Panning),
     SetChipPanning(ChipPanning),
     SetLoop(Option<LoopConfig>),
+    /// Register writes to make now, in order: a note keyed by hand.
+    WriteLive(Vec<LiveWrite>),
 }
 
 /// Playback state the pump publishes for the UI thread to poll.
@@ -267,6 +269,16 @@ impl RetroWaveAudio {
     /// Sets (or clears) the region playback loops over.
     pub fn set_loop(&mut self, config: Option<LoopConfig>) {
         self.send(Command::SetLoop(config));
+    }
+
+    /// Writes chip registers now, in order, wherever the song has got to: a
+    /// note keyed by hand. Dropped while paused -- the pump drains its queue
+    /// even then, and a real chip would sound a note that was meant for
+    /// nothing.
+    pub fn write_live(&mut self, writes: Vec<LiveWrite>) {
+        if !writes.is_empty() {
+            self.send(Command::WriteLive(writes));
+        }
     }
 
     /// The rate the engine steps at: always the OPL's native rate, since no
@@ -453,6 +465,16 @@ fn pump_loop(
                     }
                 }
                 Command::SetLoop(config) => engine.set_loop(config),
+                // Through the engine, so they take the same road to the wire
+                // as the song's own writes -- the gate, the shadow, the next
+                // flush. Only while playing: see `write_live`.
+                Command::WriteLive(writes) => {
+                    if playing {
+                        for write in writes {
+                            engine.write_live(write);
+                        }
+                    }
+                }
             }
         }
 

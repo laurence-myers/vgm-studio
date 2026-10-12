@@ -15,7 +15,8 @@
 use vgms_audio_native::NativeAudio;
 use vgms_core::config::AudioConfig;
 use vgms_synth::{
-    AudioSource, ChipMuting, ChipPanning, ChipTrims, LoopConfig, Muting, Panning, Position,
+    AudioSource, ChipMuting, ChipPanning, ChipTrims, LiveWrite, LoopConfig, Muting, Panning,
+    Position,
 };
 use vgms_ui::AudioService;
 
@@ -49,6 +50,11 @@ pub struct NativeAudioService {
     loop_config: Option<LoopConfig>,
     /// The seek to apply on the next play, when one arrived while paused.
     pending_seek: Option<PendingSeek>,
+    /// Every live write this service was handed, sent on or not. Tests only:
+    /// unlike the controls above a note is not kept, so without this there
+    /// would be nothing to read back with no audio device to send it to.
+    #[cfg(test)]
+    live_writes: Vec<LiveWrite>,
 }
 
 impl Default for NativeAudioService {
@@ -64,6 +70,8 @@ impl Default for NativeAudioService {
             boost: 1.0,
             loop_config: None,
             pending_seek: None,
+            #[cfg(test)]
+            live_writes: Vec::new(),
         }
     }
 }
@@ -98,6 +106,12 @@ impl NativeAudioService {
     #[cfg(test)]
     pub(super) const fn last_chip_trims(&self) -> &ChipTrims {
         &self.chip_trims
+    }
+
+    /// Every live write this service was handed, as above.
+    #[cfg(test)]
+    pub(super) fn last_live_writes(&self) -> &[LiveWrite] {
+        &self.live_writes
     }
 }
 
@@ -248,6 +262,22 @@ impl AudioService for NativeAudioService {
                 .as_mut()
                 .expect("stream_live checked")
                 .set_loop(config);
+        }
+    }
+
+    /// Sent only to a running stream, and never kept: the queue is drained by
+    /// the callback, which a paused stream does not run, and a note is not a
+    /// setting to restate on the next play.
+    fn write_live(&mut self, writes: &[LiveWrite]) {
+        if self.stream_live() {
+            self.audio
+                .as_mut()
+                .expect("stream_live checked")
+                .write_live(writes.to_vec());
+        }
+        #[cfg(test)]
+        {
+            self.live_writes.extend_from_slice(writes);
         }
     }
 
