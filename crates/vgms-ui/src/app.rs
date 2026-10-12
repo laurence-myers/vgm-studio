@@ -414,6 +414,11 @@ pub struct VgmStudioApp {
     /// stand still -- the audition's clock is not the song's -- and
     /// `audio_revision` is `None`, so the next Play reloads the song.
     auditioning: bool,
+    /// The notes the Instruments dialog's keyboard is holding, while what the
+    /// audio output holds is the silent bed they are keyed into. `Some` only
+    /// with `auditioning`: the keyboard borrows the output as an audition
+    /// does, for as long as it is being played rather than for one note.
+    keyboard: Option<vgms_core::opl_patch::live::LiveVoices>,
     /// The sink OS media keys (native SMTC / web media session) post transport
     /// commands into, drained each frame. A default empty sink when no platform
     /// wires it up.

@@ -1,11 +1,32 @@
 use std::sync::Arc;
 
+use vgms_core::opl_patch::live::{LiveVoices, RegWrite, keyboard_bed_vgm};
 use vgms_core::opl_patch::rewrite::MacroEdit;
 use vgms_core::opl_patch::{
     Audition, ExtractOptions, OplPatch, PatchId, PatchSet, Pitch, audition_vgm,
 };
+use vgms_core::vgm::stream::ChipTarget;
+use vgms_core::{ChipKind, VgmFile};
+use vgms_synth::LiveWrite;
 
 use super::*;
+
+/// `writes` addressed to the one chip an audition or a keyboard bed plays:
+/// the first YMF262.
+fn live_writes(writes: &[RegWrite]) -> Vec<LiveWrite> {
+    writes
+        .iter()
+        .map(|write| LiveWrite {
+            target: ChipTarget {
+                kind: ChipKind::Ymf262,
+                instance: 0,
+                port: write.port,
+            },
+            addr: u16::from(write.reg),
+            data: u16::from(write.value),
+        })
+        .collect()
+}
 
 impl VgmStudioApp {
     // -- the Instruments dialog ----------------------------------------------
@@ -158,22 +179,29 @@ impl VgmStudioApp {
             depth,
             ..Audition::default()
         };
-        let file = match audition_vgm("audition.vgm", patch, audition) {
-            Ok(file) => file,
-            Err(error) => {
-                self.alerts.push_back(Alert::error(error.to_string()));
-                return;
+        match audition_vgm("audition.vgm", patch, audition) {
+            Ok(file) => {
+                self.borrow_output(file);
             }
-        };
+            Err(error) => self.alerts.push_back(Alert::error(error.to_string())),
+        }
+    }
+
+    /// Plays `file` in the song's place, as an audition: the one note of the
+    /// Audition button, or the silent bed the keyboard keys its notes into.
+    /// Returns whether it is playing; a failure is already on the alert queue.
+    fn borrow_output(&mut self, file: VgmFile) -> bool {
         // `load` tears down the song's stream whether or not it succeeds, so
-        // the revision goes first.
+        // the revision goes first -- and with it any keyboard session, whose
+        // notes were keyed into the stream this one replaces.
         self.audio_revision = None;
         self.auditioning = false;
+        self.keyboard = None;
         self.audio.pause();
         let source = vgms_synth::AudioSource::Vgm(Arc::new(file));
         if let Err(message) = self.audio.load(source, &self.config.audio) {
             self.alerts.push_back(Alert::error(message));
-            return;
+            return false;
         }
         // The mixer is set up for the song: its mutes, pans and trims are for
         // other channels, and its loop for another timeline.
@@ -185,11 +213,12 @@ impl VgmStudioApp {
         if let Err(message) = self.audio.play() {
             self.audio.unload();
             self.alerts.push_back(Alert::error(message));
-            return;
+            return false;
         }
         self.auditioning = true;
         // Not the song's playback: its end must not snap the song's cursor.
         self.was_playing = false;
+        true
     }
 
     /// Stops an audition and hands the output back to the song (which reloads on
@@ -202,5 +231,64 @@ impl VgmStudioApp {
         self.audio.rewind();
         self.audio_revision = None;
         self.auditioning = false;
+        self.keyboard = None;
+    }
+
+    // -- the Instruments dialog's keyboard -------------------------------------
+
+    /// The keyboard's voices, with the bed they play into loaded and running.
+    ///
+    /// The first key of a session takes the audio output, as an audition does;
+    /// every key after it only writes registers. `None` if the output could
+    /// not be had -- already reported.
+    fn keyboard_voices(&mut self) -> Option<&mut LiveVoices> {
+        if self.keyboard.is_none() {
+            let file = match keyboard_bed_vgm("keyboard.vgm") {
+                Ok(file) => file,
+                Err(error) => {
+                    self.alerts.push_back(Alert::error(error.to_string()));
+                    return None;
+                }
+            };
+            if !self.borrow_output(file) {
+                return None;
+            }
+            self.keyboard = Some(LiveVoices::new());
+        }
+        self.keyboard.as_mut()
+    }
+
+    /// Keys `note` (a MIDI note number) with `patch` and holds it.
+    pub(super) fn keyboard_note_on(&mut self, patch: &OplPatch, note: u8, depth: u8) {
+        let Some(voices) = self.keyboard_voices() else {
+            return;
+        };
+        let writes = live_writes(&voices.note_on(patch, note, depth));
+        self.audio.write_live(&writes);
+    }
+
+    /// Lets go of `note`. Nothing, with no keyboard session to hold it.
+    pub(super) fn keyboard_note_off(&mut self, note: u8) {
+        if let Some(voices) = self.keyboard.as_mut() {
+            let writes = live_writes(&voices.note_off(note));
+            self.audio.write_live(&writes);
+        }
+    }
+
+    /// Brings the notes being held up to date with an edited `patch`.
+    pub(super) fn keyboard_retouch(&mut self, patch: &OplPatch) {
+        if let Some(voices) = self.keyboard.as_mut() {
+            let writes = live_writes(&voices.retouch(patch));
+            self.audio.write_live(&writes);
+        }
+    }
+
+    /// Lets go of every held note. The session stays: its releases ring out,
+    /// and the next key is two writes rather than a reload.
+    pub(super) fn keyboard_silence(&mut self) {
+        if let Some(voices) = self.keyboard.as_mut() {
+            let writes = live_writes(&voices.release_all());
+            self.audio.write_live(&writes);
+        }
     }
 }

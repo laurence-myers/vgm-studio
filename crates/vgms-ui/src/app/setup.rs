@@ -63,6 +63,7 @@ impl VgmStudioApp {
             window_title: String::new(),
             was_playing: false,
             auditioning: false,
+            keyboard: None,
             media_keys: MediaKeys::default(),
             pending_open: initial_file,
             pending_load: None,

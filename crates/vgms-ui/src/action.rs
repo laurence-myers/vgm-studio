@@ -404,6 +404,25 @@ pub enum PlaybackAction {
         pitch: vgms_core::opl_patch::Pitch,
         depth: u8,
     },
+    /// Let go of a note the Instruments dialog's keyboard is holding.
+    KeyboardNoteOff {
+        note: u8,
+    },
+    /// Key a note on the Instruments dialog's keyboard: `patch` at MIDI note
+    /// `note`, held until its `KeyboardNoteOff`. `depth` as for
+    /// `AuditionPatch`.
+    KeyboardNoteOn {
+        patch: Box<vgms_core::opl_patch::OplPatch>,
+        note: u8,
+        depth: u8,
+    },
+    /// The patch under the keyboard's held notes was edited: bring them up to
+    /// date, so a knob is heard as it turns.
+    KeyboardRetouch {
+        patch: Box<vgms_core::opl_patch::OplPatch>,
+    },
+    /// Let go of every note the keyboard is holding.
+    KeyboardSilence,
     NextDelay,
     Play,
     /// Play the loop join: `tail_length` ms before the loop end, looping, so the

@@ -26,7 +26,7 @@ use crate::vgm::io::{put_chip_clocks, synthesise_header};
 
 /// Both stereo outputs on, for a `0xC0` write. A YMF262 in OPL3 mode sounds
 /// nothing on a channel with neither bit set.
-const PAN_BOTH: u8 = 0x30;
+pub(super) const PAN_BOTH: u8 = 0x30;
 
 /// How to play the patch being auditioned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,14 +153,23 @@ pub fn audition_vgm(name: &str, patch: &OplPatch, audition: Audition) -> Result<
     append_wait(&mut stream, samples(audition.release_ms));
 
     let total = samples(audition.hold_ms) + samples(audition.release_ms);
+    ymf262_vgm(name, &stream, total)
+}
+
+/// A YMF262 VGM named `name` whose commands are `stream` (with no end marker)
+/// and which lasts `total_samples`.
+///
+/// # Errors
+/// If the assembled file does not read back -- a bug in the caller's stream.
+pub(super) fn ymf262_vgm(name: &str, stream: &[u8], total_samples: u64) -> Result<VgmFile> {
     let mut bytes = synthesise_header();
     put_chip_clocks(&mut bytes, OplType::Opl3)?;
     put_u32(
         &mut bytes,
         offset::TOTAL_SAMPLES,
-        u32::try_from(total).unwrap_or(u32::MAX),
+        u32::try_from(total_samples).unwrap_or(u32::MAX),
     );
-    bytes.extend_from_slice(&stream);
+    bytes.extend_from_slice(stream);
     bytes.push(command::END);
     let eof = (bytes.len() - offset::EOF) as u32;
     put_u32(&mut bytes, offset::EOF, eof);

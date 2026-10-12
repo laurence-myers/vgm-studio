@@ -579,6 +579,49 @@ mod tests {
         );
     }
 
+    /// The keyboard's bed is silence until a note is keyed into it by hand --
+    /// through a real core, so this is the whole road from a key to a sound.
+    #[test]
+    fn a_note_keyed_live_sounds_and_dies_away_once_let_go() {
+        use vgms_core::opl_patch::live::{LiveVoices, RegWrite, keyboard_bed_vgm};
+        use vgms_core::opl_patch::{Operator, OplPatch, PatchKind};
+
+        install_once();
+        let bed = keyboard_bed_vgm("keyboard.vgm").expect("the bed assembles");
+        let mut player =
+            WebPlayer::new(AudioSource::Vgm(Arc::new(bed)), 48_000, ResampleMode::Sinc)
+                .expect("the bed builds a player");
+        assert!(render_peak(&mut player, 4800) < 1e-4, "the bed is silent");
+
+        // A sustained voice with the fastest release there is.
+        let mut patch = OplPatch::blank(PatchKind::TwoOp);
+        patch.ops[0] = Operator::from_bytes([0x21, 0x1A, 0xF2, 0x53, 0x00]);
+        patch.ops[1] = Operator::from_bytes([0x21, 0x00, 0xF3, 0x7F, 0x00]);
+        patch.fb_conn = [0x08, 0];
+        let key = |player: &mut WebPlayer, writes: Vec<RegWrite>| {
+            let triples: Vec<(u8, u16, u16)> = writes
+                .iter()
+                .map(|write| (write.port, u16::from(write.reg), u16::from(write.value)))
+                .collect();
+            player.write_live(ChipKind::Ymf262, 0, &triples);
+        };
+
+        let mut voices = LiveVoices::new();
+        key(&mut player, voices.note_on(&patch, 69, 0));
+        assert!(render_peak(&mut player, 9600) > 0.01, "the note sounds");
+        assert!(
+            render_peak(&mut player, 48_000) > 0.01,
+            "and holds for as long as the key does"
+        );
+
+        key(&mut player, voices.note_off(69));
+        render_peak(&mut player, 24_000);
+        assert!(
+            render_peak(&mut player, 4800) < 1e-3,
+            "and dies away once it is let go"
+        );
+    }
+
     #[test]
     fn the_peak_meter_reads_once_then_resets() {
         install_once();

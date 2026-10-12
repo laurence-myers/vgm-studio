@@ -715,6 +715,375 @@ fn reset_puts_a_macro_back_too() {
     assert!(dialog.macro_edits().is_empty());
 }
 
+/// The instruments fixture in a window tall enough to show the whole dialog
+/// with its piano strip: in the usual test window the strip is under the fold
+/// of the dialog's scrolled body, where the pointer cannot reach it.
+fn tall_harness() -> (Harness<'static, VgmStudioApp>, Handles) {
+    build_sized(
+        Some(picked_vgm(&instruments_vgm())),
+        false,
+        false,
+        egui::vec2(1000.0, 900.0),
+    )
+}
+
+/// Switches the dialog's typing keyboard on (or off).
+fn toggle_keyboard(harness: &mut Harness<'static, VgmStudioApp>) {
+    harness.get_by_label("Typing keyboard").click();
+    // The piano strip comes and goes with it, and the footer moves.
+    harness.run_steps(12);
+}
+
+/// The notes the dialog's keyboard is holding.
+fn held_notes(harness: &Harness<'static, VgmStudioApp>) -> Vec<u8> {
+    harness
+        .state()
+        .dialogs
+        .instruments
+        .as_ref()
+        .unwrap()
+        .held_notes()
+}
+
+/// The last write a keyboard made to a channel's key register, as
+/// `(channel, value)`.
+fn last_key_write(handles: &Handles) -> Option<(u16, u16)> {
+    handles
+        .audio
+        .borrow()
+        .live_writes
+        .iter()
+        .rev()
+        .find(|write| write.target.port == 0 && (0xB0..0xB9).contains(&write.addr))
+        .map(|write| (write.addr - 0xB0, write.data))
+}
+
+#[test]
+fn the_typing_keyboard_keys_a_note_and_lets_it_go() {
+    use vgms_core::opl_patch::live::note_pitch;
+
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+
+    // Off until asked for: a key is only a key.
+    harness.key_press(Key::Q);
+    harness.run_steps(3);
+    assert_eq!(handles.audio.borrow().load_count, 0);
+    assert!(harness.query_by_label("Piano").is_none());
+
+    toggle_keyboard(&mut harness);
+    assert!(harness.query_by_label("Piano").is_some());
+    assert_eq!(
+        handles.audio.borrow().load_count,
+        0,
+        "nothing is borrowed until a key goes down"
+    );
+
+    // Q is the C above middle C; the first key takes the output.
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    {
+        let audio = handles.audio.borrow();
+        assert_eq!(audio.load_count, 1);
+        assert!(audio.playing);
+        let Some(vgms_synth::AudioSource::Vgm(file)) = &audio.loaded else {
+            panic!("the keyboard plays into a VGM, got {:?}", audio.loaded)
+        };
+        assert_eq!(file.name, "keyboard.vgm");
+        assert!(
+            audio
+                .live_writes
+                .iter()
+                .all(|write| write.target.kind == vgms_core::ChipKind::Ymf262)
+        );
+        assert_eq!(
+            audio.loops.last(),
+            Some(&None),
+            "the song's loop is not its"
+        );
+    }
+    let pitch = note_pitch(72);
+    let high = u16::from(pitch.block << 2) | (pitch.fnum >> 8);
+    assert_eq!(last_key_write(&handles), Some((0, high | 0x20)));
+    assert_eq!(held_notes(&harness), [72]);
+    assert!(harness.state().auditioning);
+    assert_eq!(harness.state().audio_revision, None);
+
+    // Held, not repeated: more frames are not more notes.
+    let writes = handles.audio.borrow().live_writes.len();
+    harness.run_steps(5);
+    assert_eq!(handles.audio.borrow().live_writes.len(), writes);
+
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+    assert_eq!(last_key_write(&handles), Some((0, high)), "the key came up");
+    assert!(held_notes(&harness).is_empty());
+
+    // The session stays for the next key: no second load, and the note is
+    // its pitch and its key, on a channel of its own.
+    let before = handles.audio.borrow().live_writes.len();
+    harness.key_down(Key::Z);
+    harness.run_steps(3);
+    assert_eq!(handles.audio.borrow().load_count, 1);
+    assert_eq!(held_notes(&harness), [60]);
+    let low = note_pitch(60);
+    assert_eq!(
+        last_key_write(&handles),
+        Some((1, u16::from(low.block << 2) | (low.fnum >> 8) | 0x20))
+    );
+    assert!(handles.audio.borrow().live_writes.len() > before);
+}
+
+#[test]
+fn the_keyboard_plays_chords_and_the_sharps() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+
+    // C, E and G on the top row, then the C sharp over them.
+    for key in [Key::Q, Key::E, Key::T] {
+        harness.key_down(key);
+    }
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [72, 76, 79]);
+    harness.key_down(Key::Num2);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [72, 73, 76, 79]);
+
+    harness.key_up(Key::E);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [72, 73, 79]);
+
+    // The bottom row runs on into the top row's octave: comma is Q's note,
+    // and it sounds until both are let go.
+    harness.key_down(Key::Comma);
+    harness.run_steps(3);
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [72, 73, 79]);
+    harness.key_up(Key::Comma);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [73, 79]);
+}
+
+/// A name is typed with the same keys. While its field has the keyboard they
+/// are letters, not notes.
+#[test]
+fn typing_a_name_does_not_play_it() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+
+    harness
+        .get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .focus();
+    harness.run_steps(3);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+    assert_eq!(handles.audio.borrow().load_count, 0);
+}
+
+#[test]
+fn a_shortcut_is_not_a_note() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_steps(3);
+    harness.key_up_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run_steps(3);
+    assert_eq!(handles.audio.borrow().load_count, 0);
+    assert!(held_notes(&harness).is_empty());
+}
+
+#[test]
+fn the_octave_knob_moves_the_keyboard() {
+    let (mut harness, _handles) = tall_harness();
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    // Down to the bottom of its range: Z is then the lowest C there is.
+    let center = harness.get_by_label("Octave").rect().center();
+    drag_knob(&mut harness, center, -400.0);
+    harness.key_down(Key::Z);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [12]);
+    harness.key_up(Key::Z);
+    harness.run_steps(3);
+
+    // A right-click is back to middle C.
+    harness.get_by_label("Octave").click_secondary();
+    harness.run_steps(3);
+    harness.key_down(Key::Z);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [60]);
+}
+
+#[test]
+fn a_piano_key_sounds_while_the_pointer_holds_it() {
+    let (mut harness, handles) = tall_harness();
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    let strip = harness.get_by_label("Piano").rect();
+
+    // The strip's fifth key is E.
+    let e = crate::widgets::piano::key_center(strip, 4);
+    harness.drag_at(e);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [64]);
+    assert_eq!(handles.audio.borrow().load_count, 1);
+
+    // Sliding to the next key lets go of the first.
+    let f = crate::widgets::piano::key_center(strip, 5);
+    harness.hover_at(f);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [65]);
+
+    harness.drop_at(f);
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+    let (_, value) = last_key_write(&handles).expect("a key-off");
+    assert_eq!(value & 0x20, 0);
+}
+
+/// The keyboard plays the working copy, and a knob turned under a held note
+/// is heard on that note -- as the one register that changed.
+#[test]
+fn a_knob_turned_under_a_held_note_is_sent_to_it() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    let before = handles.audio.borrow().live_writes.len();
+
+    harness
+        .state_mut()
+        .dialogs
+        .instruments
+        .as_mut()
+        .unwrap()
+        .set_field(PatchField::Feedback, 7);
+    harness.run_steps(3);
+    let audio = handles.audio.borrow();
+    let sent = &audio.live_writes[before..];
+    // Feedback 7 in bits 1-3, the lead's connection bit, both outputs on.
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].addr, 0xC0);
+    assert_eq!(sent[0].data & 0x0E, 0x0E);
+    assert_eq!(sent[0].data & 0x30, 0x30);
+}
+
+#[test]
+fn switching_the_keyboard_off_lets_go_of_what_it_held() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.key_down(Key::E);
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness).len(), 2);
+
+    toggle_keyboard(&mut harness);
+    assert!(held_notes(&harness).is_empty());
+    let audio = handles.audio.borrow();
+    let offs: Vec<_> = audio.live_writes.iter().rev().take(2).collect();
+    assert!(
+        offs.iter()
+            .all(|write| (0xB0..0xB9).contains(&write.addr) && write.data & 0x20 == 0),
+        "{offs:?}"
+    );
+}
+
+#[test]
+fn closing_the_dialog_ends_the_keyboards_session() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    assert!(harness.state().auditioning);
+    assert!(harness.state().keyboard.is_some());
+
+    harness.state_mut().dialogs.instruments = None;
+    harness.run_steps(2);
+    assert!(!harness.state().auditioning);
+    assert!(harness.state().keyboard.is_none());
+    assert!(!handles.audio.borrow().playing);
+
+    // And the song is the song again.
+    harness.key_up(Key::Q);
+    harness.run();
+    harness.get_by_label("Play").click();
+    harness.run_steps(3);
+    let audio = handles.audio.borrow();
+    let Some(vgms_synth::AudioSource::Vgm(file)) = &audio.loaded else {
+        panic!("the song is a VGM")
+    };
+    assert_eq!(file.name, "instruments.vgm");
+}
+
+/// The Audition button plays its one note in the keyboard's place; the next
+/// key takes the output back with a session of its own.
+#[test]
+fn an_audition_takes_the_output_from_the_keyboard_and_a_key_takes_it_back() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_press(Key::Q);
+    harness.run_steps(3);
+    assert!(harness.state().keyboard.is_some());
+
+    harness.get_by_label("Audition").click();
+    harness.run_steps(3);
+    assert!(harness.state().keyboard.is_none());
+    assert_eq!(handles.audio.borrow().load_count, 2);
+
+    harness.key_down(Key::W);
+    harness.run_steps(3);
+    assert!(harness.state().keyboard.is_some());
+    assert_eq!(handles.audio.borrow().load_count, 3);
+    assert_eq!(held_notes(&harness), [74]);
+}
+
+/// The keyboard is how the dialog is set up: an apply rebuilds the dialog
+/// and must leave it on, in its octave.
+#[test]
+fn an_apply_keeps_the_keyboard_on() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    edit_attack(&mut harness, 6);
+    harness.get_by_label("Apply to Song").click();
+    harness.run_steps(12);
+    assert!(harness.query_by_label("Piano").is_some());
+}
+
+#[test]
+fn snapshot_instruments_dialog_keyboard() {
+    let (mut harness, _handles) = build_sized(
+        Some(picked_vgm(&instruments_vgm())),
+        false,
+        true,
+        egui::vec2(1000.0, 900.0),
+    );
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    // A C major triad on the top row, to show the keys lit.
+    for key in [Key::Q, Key::E, Key::T] {
+        harness.key_down(key);
+    }
+    // Not `settled_snapshot`: the held notes are a session borrowing the
+    // output, which asks for repaints for as long as it lasts, so there is no
+    // settling to wait for.
+    harness.remove_cursor();
+    harness.run_steps(3);
+    let _permit = crate::test_gpu::render_permit();
+    harness.snapshot("instruments_dialog_keyboard");
+}
+
 #[test]
 fn snapshot_instruments_dialog_macro() {
     let (mut harness, _handles) = build_sized(

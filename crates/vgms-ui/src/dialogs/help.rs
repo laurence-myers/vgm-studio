@@ -214,6 +214,20 @@ const SECTIONS: &[Section] = &[
                 Keys::Text("Click the algorithm or a waveform"),
                 "Step to the next; right-click steps back",
             ),
+            (
+                Keys::Text("Z X C V B N M , . /"),
+                "With Typing keyboard on: play C D E F G A B, and on up",
+            ),
+            (Keys::Text("S D G H J L ;"), "The sharps between them"),
+            (
+                Keys::Text("Q W E R T Y U I O P"),
+                "The same notes an octave higher",
+            ),
+            (Keys::Text("2 3 5 6 7 9 0"), "The sharps between those"),
+            (
+                Keys::Text("Hold a piano key"),
+                "Play it; slide along the strip to run along the notes",
+            ),
         ],
     },
     Section {

@@ -643,6 +643,12 @@ impl VgmStudioApp {
                 pitch,
                 depth,
             } => self.audition_patch(&patch, pitch, depth),
+            PlaybackAction::KeyboardNoteOff { note } => self.keyboard_note_off(note),
+            PlaybackAction::KeyboardNoteOn { patch, note, depth } => {
+                self.keyboard_note_on(&patch, note, depth);
+            }
+            PlaybackAction::KeyboardRetouch { patch } => self.keyboard_retouch(&patch),
+            PlaybackAction::KeyboardSilence => self.keyboard_silence(),
             PlaybackAction::NextDelay => self.delay_navigate(false),
             PlaybackAction::Play => self.do_play(),
             PlaybackAction::PlaySeam => self.do_play_seam(),

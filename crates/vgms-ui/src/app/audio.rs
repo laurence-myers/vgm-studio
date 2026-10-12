@@ -48,6 +48,11 @@ impl VgmStudioApp {
             .audio_source()
             .ok_or_else(|| "No song is loaded.".to_owned())?;
         self.audio.load(source, &self.config.audio)?;
+        // The song has the output again. An audition or a keyboard session
+        // that held it is over, however the song came to be played -- a media
+        // key reaches Play from behind the dialog that started one.
+        self.auditioning = false;
+        self.keyboard = None;
         self.push_muting();
         self.push_panning();
         self.push_trims();

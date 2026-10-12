@@ -35,7 +35,7 @@ use crate::theme::tabs::{self, Tab};
 use crate::theme::{Palette, bevel};
 use crate::widgets::envelope::Envelope;
 use crate::widgets::pan_knob::{self, VALUE_CELL, ValueKnob};
-use crate::widgets::{algorithm, envelope, wave_select};
+use crate::widgets::{algorithm, envelope, piano, wave_select};
 
 /// How tall the instrument table may grow before it scrolls: its header and
 /// four rows, with a sliver of the fifth to say there are more.
@@ -78,12 +78,48 @@ impl InstrumentPage {
 
 /// How the dialog is set up rather than what it holds: what outlives the
 /// dialog being rebuilt on a rewritten or re-read song.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InstrumentsView {
     /// What the Export button writes.
     pub export_format: ExportFormat,
     /// The page last chosen. An instrument with nothing on it shows Operators.
     pub page: InstrumentPage,
+    /// Whether the typing keyboard plays the selected instrument.
+    pub keyboard: bool,
+    /// The octave of the keyboard's bottom letter row, `0..=`[`OCTAVE_MAX`]:
+    /// 4 puts middle C on Z.
+    pub octave: u8,
+}
+
+impl Default for InstrumentsView {
+    fn default() -> Self {
+        Self {
+            export_format: ExportFormat::default(),
+            page: InstrumentPage::default(),
+            keyboard: false,
+            octave: OCTAVE_DEFAULT,
+        }
+    }
+}
+
+/// The octave the keyboard starts in: middle C on Z, the C above it on Q.
+const OCTAVE_DEFAULT: u8 = 4;
+/// The highest octave the keyboard can be set to: its top key is then the
+/// highest E a MIDI note number reaches.
+const OCTAVE_MAX: u8 = 7;
+
+/// The MIDI note of the keyboard's first key, the C of `octave`.
+const fn keyboard_base(octave: u8) -> u8 {
+    12 * (octave + 1)
+}
+
+/// What is holding a note down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldBy {
+    /// A key of the typing keyboard.
+    Key(egui::Key),
+    /// The pointer, on the piano strip.
+    Pointer,
 }
 
 /// What Export writes for the selected instrument.
@@ -123,8 +159,20 @@ pub struct InstrumentsDialog {
     song_name: String,
     /// Whether the song is a DRO, which applying an edit turns into a VGM.
     converts: bool,
-    /// The export format and the page showing.
+    /// The export format, the page showing, and the keyboard's set-up.
     view: InstrumentsView,
+    /// The notes being played, with what holds each down. Two keys can hold
+    /// one note; it sounds until the last of them lets go.
+    held: Vec<(HeldBy, u8)>,
+    /// The patch the notes being held were last sent, to notice a knob being
+    /// turned under them.
+    sounding: Option<OplPatch>,
+    /// Whether the name field had the keyboard this frame: typing a name must
+    /// not play it.
+    name_focused: bool,
+    /// The piano key the pointer was held on this frame, in semitones from the
+    /// strip's first.
+    pointer_key: Option<u8>,
 }
 
 impl InstrumentsDialog {
@@ -157,7 +205,132 @@ impl InstrumentsDialog {
             song_name: song_name.to_owned(),
             converts,
             view: InstrumentsView::default(),
+            held: Vec::new(),
+            sounding: None,
+            name_focused: false,
+            pointer_key: None,
             set,
+        }
+    }
+
+    /// The MIDI notes being played, lowest first.
+    #[cfg(test)]
+    pub(crate) fn held_notes(&self) -> Vec<u8> {
+        let mut notes: Vec<u8> = self.held.iter().map(|&(_, note)| note).collect();
+        notes.sort_unstable();
+        notes.dedup();
+        notes
+    }
+
+    /// Works out which notes went down and came up this frame -- from the
+    /// typing keyboard and from the pointer on the piano strip -- and asks the
+    /// app to play them.
+    ///
+    /// Called after the dialog is drawn, so it knows whether the name field
+    /// has the keyboard and which piano key the pointer is on.
+    fn play_keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if !self.view.keyboard || self.set.is_empty() {
+            // Switched off under held keys: nothing is left to let them go.
+            if !self.held.is_empty() {
+                self.held.clear();
+                self.sounding = None;
+                actions.push(Action::Playback(PlaybackAction::KeyboardSilence));
+            }
+            return;
+        }
+        let base = keyboard_base(self.view.octave);
+        let mut pressed: Vec<(HeldBy, u8)> = Vec::new();
+        let mut released: Vec<HeldBy> = Vec::new();
+        ctx.input(|input| {
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: down,
+                    repeat,
+                    modifiers,
+                } = event
+                else {
+                    continue;
+                };
+                if !*down {
+                    released.push(HeldBy::Key(*key));
+                    continue;
+                }
+                // Not the repeats of a held key, not a shortcut, and not while
+                // a name is being typed.
+                if *repeat || self.name_focused || modifiers.command || modifiers.alt {
+                    continue;
+                }
+                // By where the key is rather than what it types, so the rows
+                // are the rows on any layout.
+                if let Some(semitone) = piano::key_semitone(physical_key.unwrap_or(*key)) {
+                    pressed.push((HeldBy::Key(*key), base + semitone));
+                }
+            }
+            // A key whose release never came -- the window lost the keyboard
+            // under it -- would otherwise sound for ever.
+            for &(by, _) in &self.held {
+                if let HeldBy::Key(key) = by
+                    && (!input.focused || !input.keys_down.contains(&key))
+                {
+                    released.push(by);
+                }
+            }
+        });
+        // The pointer holds at most one key; sliding to another lets go of the
+        // first.
+        let pointing = self.pointer_key.map(|semitone| base + semitone);
+        let pointed = self
+            .held
+            .iter()
+            .find(|(by, _)| *by == HeldBy::Pointer)
+            .map(|&(_, note)| note);
+        if pointed != pointing {
+            if pointed.is_some() {
+                released.push(HeldBy::Pointer);
+            }
+            if let Some(note) = pointing {
+                pressed.push((HeldBy::Pointer, note));
+            }
+        }
+
+        for by in released {
+            if let Some(at) = self.held.iter().position(|&(held, _)| held == by) {
+                let (_, note) = self.held.remove(at);
+                if !self.held.iter().any(|&(_, other)| other == note) {
+                    actions.push(Action::Playback(PlaybackAction::KeyboardNoteOff { note }));
+                }
+            }
+        }
+        let selected = self.selected.min(self.patches.len().saturating_sub(1));
+        let patch = self.patches[selected];
+        let depth = self.set.patches[selected].depth;
+        for (by, note) in pressed {
+            if note > vgms_core::opl_patch::live::NOTE_MAX
+                || self.held.iter().any(|&(held, _)| held == by)
+            {
+                continue;
+            }
+            let sounding = self.held.iter().any(|&(_, other)| other == note);
+            self.held.push((by, note));
+            if !sounding {
+                actions.push(Action::Playback(PlaybackAction::KeyboardNoteOn {
+                    patch: Box::new(patch),
+                    note,
+                    depth,
+                }));
+                self.sounding = Some(patch);
+            }
+        }
+        if self.held.is_empty() {
+            self.sounding = None;
+        } else if self.sounding != Some(patch) {
+            // A knob was turned under a held note: let it be heard on it.
+            actions.push(Action::Playback(PlaybackAction::KeyboardRetouch {
+                patch: Box::new(patch),
+            }));
+            self.sounding = Some(patch);
         }
     }
 
@@ -417,6 +590,10 @@ impl InstrumentsDialog {
         // is one nobody finds. The body borrows `self` mutably, so the footer
         // works from values read here and reports its clicks through cells.
         let has_selection = !self.set.is_empty();
+        // Both are read off the frame's widgets, and stand at "no" until one
+        // says otherwise.
+        self.name_focused = false;
+        self.pointer_key = None;
         let edited = has_selection && self.is_edited(self.selected);
         let any_edited = !self.edits().is_empty() || !self.macro_edits().is_empty();
         let apply = std::cell::Cell::new(false);
@@ -509,6 +686,7 @@ impl InstrumentsDialog {
         if audition.get() {
             self.on_audition(actions);
         }
+        self.play_keyboard(ctx, actions);
         open && !close.get()
     }
 
@@ -671,7 +849,8 @@ impl InstrumentsDialog {
                     .color(palette.data_label)
                     .strong(),
             );
-            super::text_field(ui, palette, &mut self.names[selected], NAME_WIDTH);
+            self.name_focused =
+                super::text_field(ui, palette, &mut self.names[selected], NAME_WIDTH).has_focus();
             ui.colored_label(palette.muted, kind.name());
             // What the footer's Export writes. Beside the name because both
             // are about the file, not the sound.
@@ -696,9 +875,23 @@ impl InstrumentsDialog {
         let cells = InstrumentPage::ALL.map(|page| {
             Tab::new(page.label()).enabled(page == InstrumentPage::Operators || !still)
         });
-        if let Some(clicked) = tabs::strip(ui, palette, &cells, page as usize) {
-            self.view.page = InstrumentPage::ALL[clicked];
-        }
+        ui.horizontal(|ui| {
+            if let Some(clicked) = tabs::strip(ui, palette, &cells, page as usize) {
+                self.view.page = InstrumentPage::ALL[clicked];
+            }
+            // On the tab row rather than a page of its own: it is for playing
+            // the instrument while its knobs are in reach, whichever page
+            // they are on.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                bevel::toggle(
+                    ui,
+                    palette,
+                    &mut self.view.keyboard,
+                    crate::strings::INSTRUMENTS_KEYBOARD_CAPTION,
+                )
+                .on_hover_text(crate::strings::INSTRUMENTS_KEYBOARD_HOVER);
+            });
+        });
         ui.add_space(6.0);
 
         // A YM3812 has four waveforms; only a YMF262 has all eight.
@@ -714,6 +907,44 @@ impl InstrumentsDialog {
                     self.operators_page(ui, palette, selected, waveform_max);
                 }
                 InstrumentPage::Macro => self.macro_page(ui, palette, selected, waveform_max),
+            }
+        });
+        if self.view.keyboard {
+            self.keyboard_row(ui, palette);
+        }
+    }
+
+    /// The piano strip, lit where notes are held, and the octave it starts
+    /// at. Shown while the typing keyboard is on.
+    fn keyboard_row(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        let base = keyboard_base(self.view.octave);
+        let lit: Vec<u8> = self
+            .held
+            .iter()
+            .filter_map(|&(_, note)| note.checked_sub(base))
+            .filter(|&semitone| semitone < piano::KEYS)
+            .collect();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            // No hover text: the keys carry their own letters, and a tooltip
+            // would sit over the ones being played.
+            let (_, pointer) = piano::show(ui, palette, &lit, "Piano");
+            self.pointer_key = pointer;
+            ui.add_space(8.0);
+            let mut octave = i16::from(self.view.octave);
+            let knob = ValueKnob {
+                caption: Some("Oct"),
+                label: "Octave",
+                range: 0..=i16::from(OCTAVE_MAX),
+                default: i16::from(OCTAVE_DEFAULT),
+                format: |value| value.to_string(),
+                flagged: false,
+            };
+            if pan_knob::show_value(ui, palette, &mut octave, &knob)
+                .on_hover_text(crate::strings::INSTRUMENTS_OCTAVE_HOVER)
+                .changed()
+            {
+                self.view.octave = octave as u8;
             }
         });
     }

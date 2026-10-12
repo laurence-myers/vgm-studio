@@ -817,6 +817,11 @@ pub(crate) const INSTRUMENTS_ALGORITHM_HOVER: &str = "How the operators are wire
      the lit ones are heard. Click for the next, right-click for the one before.";
 pub(crate) const INSTRUMENTS_ENVELOPE_HOVER: &str =
     "The envelope the knobs below make. The dotted line is the key-off.";
+pub(crate) const INSTRUMENTS_KEYBOARD_CAPTION: &str = "Typing keyboard";
+pub(crate) const INSTRUMENTS_KEYBOARD_HOVER: &str = "Play this instrument, as edited, from the keyboard. Z X C V B N M and Q W E R T Y U \
+     are C to B, an octave apart; the rows above them are the sharps.";
+pub(crate) const INSTRUMENTS_OCTAVE_HOVER: &str =
+    "The octave of the Z row. 4 puts middle C on Z; the Q row is an octave higher.";
 
 /// What one knob or switch of an operator's panel does, for its hover.
 pub(crate) fn instruments_field_hover(field: vgms_core::opl_patch::OpField) -> &'static str {

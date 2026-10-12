@@ -26,6 +26,7 @@
 //! | [`patch`] | the patch itself, its fields, and its identity |
 //! | [`extract`] | the key-on-edge walker that yields a [`PatchSet`] |
 //! | [`audition`] | a one-note VGM for hearing a patch on its own |
+//! | [`live`] | the register writes that key a note by hand, on a chip already running |
 //! | [`wopl`] | the libADLMIDI instrument (`.opli`) and bank (`.wopl`) files |
 //! | [`rewrite`] | re-emitting a song with an instrument changed |
 //! | [`macros`] | what every note of an instrument does after its key-on, and software LFOs |
@@ -34,6 +35,7 @@
 pub mod audition;
 pub mod extract;
 pub mod fui;
+pub mod live;
 pub mod macros;
 pub mod patch;
 pub mod rewrite;
