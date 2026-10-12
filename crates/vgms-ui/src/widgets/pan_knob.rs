@@ -143,18 +143,33 @@ fn wheel_travel(delta: egui::Vec2) -> f32 {
 /// returns how many whole steps it has turned since the widget last got one.
 ///
 /// The travel is kept per widget (under `id`) until it adds up to a step of
-/// `points_per_step`, so a slow scroll still arrives. Taken rather than read:
-/// the stepped knobs sit in a dialog that scrolls, and a knob that turned
-/// while its page slid away under the pointer would be worse than either.
+/// `points_per_step`, so a slow scroll still arrives. It is kept with the rate
+/// it was gathered at: a caller's `points_per_step` changes with Shift, and
+/// what is left over at one rate is the same part of a step at the other, not
+/// the same number of points. Taken rather than read: the stepped knobs sit in
+/// a dialog that scrolls, and a knob that turned while its page slid away
+/// under the pointer would be worse than either.
 pub(crate) fn take_wheel_steps(ui: &mut Ui, id: egui::Id, points_per_step: f32) -> i16 {
     let scroll = wheel_travel(ui.input_mut(|i| core::mem::take(&mut i.smooth_scroll_delta)));
     if scroll == 0.0 {
         return 0;
     }
     let wheel = id.with("wheel");
-    let total = ui.data_mut(|d| d.get_temp::<f32>(wheel).unwrap_or(0.0)) + scroll;
+    let (owed, rate) = ui
+        .data_mut(|d| d.get_temp::<(f32, f32)>(wheel))
+        .unwrap_or((0.0, points_per_step));
+    // Points while the rate holds, so a notch that is a whole number of steps
+    // stays one; only a change of rate is worked through the step.
+    let owed = if rate == points_per_step {
+        owed
+    } else {
+        owed / rate * points_per_step
+    };
+    let total = owed + scroll;
     let whole = (total / points_per_step).trunc();
-    ui.data_mut(|d| d.insert_temp(wheel, total - whole * points_per_step));
+    ui.data_mut(|d| {
+        d.insert_temp(wheel, (total - whole * points_per_step, points_per_step));
+    });
     whole as i16
 }
 
@@ -882,17 +897,28 @@ mod tests {
         assert_eq!(*harness.state(), 63);
     }
 
-    /// The wheel under Shift, which egui delivers as a sideways scroll.
-    fn shift_wheel(harness: &mut egui_kittest::Harness<'static, i16>, points: f32) {
-        harness.event_modifiers(
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, points),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::SHIFT,
-            },
-            egui::Modifiers::SHIFT,
-        );
+    /// Holds Shift down, or lets it go, for every frame that follows -- as a
+    /// held key is. `Harness::event_modifiers` will not do: it lets go again
+    /// on the frame after its event, before the wheel's smoothing has
+    /// delivered more than the first part of the turn.
+    fn hold_shift(harness: &mut egui_kittest::Harness<'static, i16>, held: bool) {
+        harness.input_mut().modifiers = if held {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+    }
+
+    /// Turns the wheel `points` over the knob, under whatever is being held.
+    /// (Under Shift, egui delivers it as a sideways scroll.)
+    fn wheel(harness: &mut egui_kittest::Harness<'static, i16>, points: f32) {
+        let modifiers = harness.input().modifiers;
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, points),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        });
         // The wheel is smoothed over a few frames.
         harness.run_steps(8);
     }
@@ -905,21 +931,42 @@ mod tests {
         harness.run();
 
         // A notch up is two steps.
-        harness.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, 2.0 * STEP_WHEEL_POINTS),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-        });
-        harness.run_steps(8);
+        wheel(&mut harness, 2.0 * STEP_WHEEL_POINTS);
         assert_eq!(*harness.state(), 12);
 
-        // Under Shift the same turn is fine adjustment: fewer steps, not none.
-        shift_wheel(&mut harness, 10.0 * STEP_WHEEL_POINTS);
-        let fine = *harness.state();
-        assert!(fine > 12, "Shift+scroll must still turn the knob");
-        assert!(fine < 22, "and more slowly than without it: {fine}");
-        shift_wheel(&mut harness, -10.0 * STEP_WHEEL_POINTS);
-        assert!(*harness.state() < fine);
+        // Under Shift a step takes `FINE_FACTOR` times the travel: eleven
+        // steps' worth is two steps, and a fifth of one left over.
+        hold_shift(&mut harness, true);
+        wheel(&mut harness, 11.0 * STEP_WHEEL_POINTS);
+        assert_eq!(*harness.state(), 14);
+        wheel(&mut harness, -11.0 * STEP_WHEEL_POINTS);
+        assert_eq!(*harness.state(), 12);
+    }
+
+    /// What is left over of a turn is part of a step, and the same part of
+    /// one whichever rate comes next. Kept as points it was not: just under a
+    /// fine step is nearly five coarse ones, so the first plain notch after a
+    /// Shift+scroll jumped -- upwards, if the fine turn was up, whichever way
+    /// the notch went.
+    #[test]
+    fn travel_left_over_under_shift_is_not_coarse_steps_owed() {
+        let mut harness = value_harness(0..=63, 30);
+        let center = knob_center(&harness);
+        harness.hover_at(center);
+        harness.run();
+
+        // Three notches of a 40-point wheel, up: just short of a fine step.
+        hold_shift(&mut harness, true);
+        wheel(&mut harness, 120.0);
+        assert_eq!(*harness.state(), 30);
+
+        // Shift let go, a notch down. It is spent against the travel owed
+        // upwards; what it must not do is turn the knob up.
+        hold_shift(&mut harness, false);
+        wheel(&mut harness, -40.0);
+        assert_eq!(*harness.state(), 30);
+        // And the next goes down, by a notch's two steps less what was owed.
+        wheel(&mut harness, -40.0);
+        assert_eq!(*harness.state(), 28);
     }
 }
