@@ -79,23 +79,27 @@ fn a_note_keyed_by_hand_is_heard_through_the_sound_card() {
     patch.ops[0] = Operator::from_bytes([0x21, 0x1A, 0xF2, 0x53, 0x00]);
     patch.ops[1] = Operator::from_bytes([0x21, 0x00, 0xF3, 0x7F, 0x00]);
     patch.fb_conn = [0x08, 0];
-    let mut voices = LiveVoices::new();
 
-    // Keyed before the stream runs, a note is dropped rather than owed.
-    audio.write_live(&live(&voices.note_on(&patch, 69, 0)));
-    audio.write_live(&live(&voices.note_off(69)));
+    // Keyed before the stream runs, a note is dropped rather than owed -- and
+    // the service says so. These are voices of their own for that reason:
+    // nothing of the burst reached the chip, so the voices that play the real
+    // note below must not have been told it did.
+    let mut unheard = LiveVoices::new();
+    assert!(!audio.write_live(&live(&unheard.note_on(&patch, 69, 0))));
+    assert!(!audio.write_live(&live(&unheard.note_off(69))));
     audio.play().expect("the stream starts");
     sleep(Duration::from_millis(300));
     let bed_alone = peak(&mut audio);
     assert!(bed_alone < 1e-4, "the bed is silent, got {bed_alone}");
 
-    audio.write_live(&live(&voices.note_on(&patch, 69, 0)));
+    let mut voices = LiveVoices::new();
+    assert!(audio.write_live(&live(&voices.note_on(&patch, 69, 0))));
     sleep(Duration::from_millis(500));
     let held = peak(&mut audio);
     assert!(held > 5e-4, "the note is heard, got {held}");
     assert!(audio.is_playing() && !audio.is_finished());
 
-    audio.write_live(&live(&voices.note_off(69)));
+    assert!(audio.write_live(&live(&voices.note_off(69))));
     sleep(Duration::from_millis(300));
     // What was measured while it died away is not the question.
     let _ = peak(&mut audio);

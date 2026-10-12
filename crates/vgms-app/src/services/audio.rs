@@ -255,15 +255,15 @@ impl AudioService for NativeAudioService {
     /// Sent only to a running stream, and never kept: the queue is drained by
     /// the callback, which a paused stream does not run, and a note is not a
     /// setting to restate on the next play.
-    fn write_live(&mut self, writes: &[LiveWrite]) {
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool {
         #[cfg(test)]
         live_write_log::record(writes);
-        if self.stream_live() {
-            self.audio
+        self.stream_live()
+            && self
+                .audio
                 .as_mut()
                 .expect("stream_live checked")
-                .write_live(writes);
-        }
+                .write_live(writes)
     }
 
     fn is_playing(&self) -> bool {

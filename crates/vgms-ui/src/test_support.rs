@@ -254,6 +254,9 @@ pub(crate) struct AudioLog {
     /// keyboard. Recorded playing or not; a real backend drops them unless it
     /// is playing, and the tests that care check `playing` beside this.
     pub live_writes: Vec<vgms_synth::LiveWrite>,
+    /// While set, live writes are refused whole and not recorded -- a stream
+    /// that is not running, or too far behind to queue them.
+    pub drop_live_writes: bool,
     /// Toggled by `play`/`pause`; also directly settable by a test.
     pub playing: bool,
     /// Read by `is_finished`; a test sets it to exercise end-of-song handling.
@@ -364,8 +367,13 @@ impl AudioService for FakeAudioService {
         self.0.borrow_mut().loops.push(config);
     }
 
-    fn write_live(&mut self, writes: &[vgms_synth::LiveWrite]) {
-        self.0.borrow_mut().live_writes.extend_from_slice(writes);
+    fn write_live(&mut self, writes: &[vgms_synth::LiveWrite]) -> bool {
+        let mut log = self.0.borrow_mut();
+        if log.drop_live_writes {
+            return false;
+        }
+        log.live_writes.extend_from_slice(writes);
+        true
     }
 
     fn is_playing(&self) -> bool {

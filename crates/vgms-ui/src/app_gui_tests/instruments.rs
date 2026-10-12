@@ -1142,6 +1142,71 @@ fn switching_the_keyboard_off_lets_go_of_what_it_held() {
     );
 }
 
+/// A burst the output does not take never reaches the chip, and the keyboard
+/// must not go on as if it had: believing a patch loaded on a channel that
+/// was never sent one, the next note there would be its pitch and key alone.
+/// What is believed of the chip is true, or there is no session.
+#[test]
+fn a_note_the_output_does_not_take_ends_the_session() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+    assert!(harness.state().keyboard.is_some());
+    assert_eq!(handles.audio.borrow().load_count, 1);
+
+    // The stream stops taking writes: stalled, or not running after all.
+    handles.audio.borrow_mut().drop_live_writes = true;
+    harness.key_down(Key::W);
+    harness.run_steps(3);
+    assert!(
+        harness.state().keyboard.is_none(),
+        "nothing of the note reached the chip, so nothing is believed of it"
+    );
+    assert!(!harness.state().auditioning);
+    assert!(
+        !handles.audio.borrow().playing,
+        "and the output is given back"
+    );
+    harness.key_up(Key::W);
+    harness.run_steps(3);
+
+    // The next key starts over. The bed is loaded again, which resets the
+    // chip, and the note is sent whole: set-up, patch, pitch and key.
+    handles.audio.borrow_mut().drop_live_writes = false;
+    let before = handles.audio.borrow().live_writes.len();
+    harness.key_down(Key::E);
+    harness.run_steps(3);
+    let audio = handles.audio.borrow();
+    assert_eq!(audio.load_count, 2);
+    assert_eq!(audio.live_writes.len() - before, 3 + 11 + 2);
+}
+
+/// The same for a key coming up: a key-off that is dropped leaves the chip
+/// holding a note nothing will ever let go. Ending the session silences it.
+#[test]
+fn a_release_the_output_does_not_take_does_not_leave_its_note_sounding() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    assert!(handles.audio.borrow().playing);
+
+    handles.audio.borrow_mut().drop_live_writes = true;
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+    assert!(harness.state().keyboard.is_none());
+    assert!(
+        !handles.audio.borrow().playing,
+        "the chip stops being played"
+    );
+}
+
 /// How many test frames a stretch of seconds is: the harness steps a quarter
 /// of a second at a time.
 fn frames(seconds: f32) -> usize {

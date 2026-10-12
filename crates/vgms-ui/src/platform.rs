@@ -505,9 +505,16 @@ pub trait AudioService {
     /// them, since a note keyed into silence is not owed later. Nothing is
     /// remembered across a seek, a rewind or a load.
     ///
+    /// Returns whether they were taken. All of them or none: `false` means
+    /// the chip got none of it, and whoever keeps account of what the chip
+    /// holds must not count on any. `true` is the backend's word that they
+    /// are on their way to a stream it believes is running, not that the chip
+    /// has them yet.
+    ///
     /// Required, for the reason on [`set_chip_muting`](Self::set_chip_muting):
     /// defaulted, a forwarding wrapper would swallow every note in silence.
-    fn write_live(&mut self, writes: &[LiveWrite]);
+    #[must_use]
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool;
 
     fn is_playing(&self) -> bool;
 

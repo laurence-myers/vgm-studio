@@ -366,12 +366,12 @@ impl AudioService for WebAudioService {
         self.post(command);
     }
 
-    fn write_live(&mut self, writes: &[LiveWrite]) {
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool {
         // A note keyed into a paused song is not owed later. One keyed while
         // the node is still being set up is: `post` queues it behind the play
         // that asked for the node, so the first key of a session still sounds.
         if !self.inner.borrow().playing {
-            return;
+            return false;
         }
         // One message per run of writes to the same chip instance, in order --
         // which for a keyboard is one message: every write is the one OPL3's.
@@ -397,6 +397,7 @@ impl AudioService for WebAudioService {
             ));
             rest = &rest[run..];
         }
+        true
     }
 
     fn is_playing(&self) -> bool {

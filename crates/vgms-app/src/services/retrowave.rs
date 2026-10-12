@@ -220,12 +220,14 @@ impl AudioService for RetroWaveAudioService {
     /// hand-keyed OPL note is written for. Not kept for the next
     /// [`play`](Self::play), unlike the controls above -- a note is an event,
     /// not a setting.
-    fn write_live(&mut self, writes: &[LiveWrite]) {
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool {
         if self.playing
             && let Some(audio) = &mut self.audio
         {
             audio.write_live(writes.to_vec());
+            return true;
         }
+        false
     }
 
     fn is_playing(&self) -> bool {
@@ -405,8 +407,8 @@ impl AudioService for SwitchingAudioService {
     }
 
     /// Forwarded like the chip mutes, and required for the same reason.
-    fn write_live(&mut self, writes: &[LiveWrite]) {
-        self.active_mut().write_live(writes);
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool {
+        self.active_mut().write_live(writes)
     }
 
     fn is_playing(&self) -> bool {
@@ -543,7 +545,10 @@ mod tests {
         // A note is not kept as the controls are, so it is read off the log
         // the backend keeps for this test rather than off the backend.
         crate::services::audio::live_write_log::take();
-        service.write_live(&[note]);
+        assert!(
+            !service.write_live(&[note]),
+            "the backend's answer comes back too: nothing is playing to take it"
+        );
         assert_eq!(
             crate::services::audio::live_write_log::take(),
             [note],

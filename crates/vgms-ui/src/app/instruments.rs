@@ -322,23 +322,23 @@ impl VgmStudioApp {
         let Some(voices) = self.keyboard_voices() else {
             return;
         };
-        let writes = live_writes(&voices.note_on(patch, note, depth));
-        self.audio.write_live(&writes);
+        let writes = voices.note_on(patch, note, depth);
+        self.keyboard_send(&writes);
     }
 
     /// Lets go of `note`. Nothing, with no keyboard session to hold it.
     pub(super) fn keyboard_note_off(&mut self, note: u8) {
         if let Some(session) = self.keyboard.as_mut() {
-            let writes = live_writes(&session.voices.note_off(note));
-            self.audio.write_live(&writes);
+            let writes = session.voices.note_off(note);
+            self.keyboard_send(&writes);
         }
     }
 
     /// Brings the notes being held up to date with an edited `patch`.
     pub(super) fn keyboard_retouch(&mut self, patch: &OplPatch) {
         if let Some(session) = self.keyboard.as_mut() {
-            let writes = live_writes(&session.voices.retouch(patch));
-            self.audio.write_live(&writes);
+            let writes = session.voices.retouch(patch);
+            self.keyboard_send(&writes);
         }
     }
 
@@ -346,8 +346,24 @@ impl VgmStudioApp {
     /// and the next key is two writes rather than a reload.
     pub(super) fn keyboard_silence(&mut self) {
         if let Some(session) = self.keyboard.as_mut() {
-            let writes = live_writes(&session.voices.release_all());
-            self.audio.write_live(&writes);
+            let writes = session.voices.release_all();
+            self.keyboard_send(&writes);
+        }
+    }
+
+    /// Makes the writes a keyboard session's [`LiveVoices`] has just worked
+    /// out -- and accounted for as made.
+    ///
+    /// If the output does not take them (its stream is not running after all,
+    /// or is too far behind to queue them) the chip has none of the burst,
+    /// and the session's account of the chip is wrong from here: a channel
+    /// believed loaded that was never sent its patch, a note believed let go
+    /// that is still keyed. Nothing is patched up. The session ends, which
+    /// silences the chip, and the next key begins another: the bed loaded
+    /// again, the chip reset by it, and nothing believed of it yet.
+    fn keyboard_send(&mut self, writes: &[RegWrite]) {
+        if !writes.is_empty() && !self.audio.write_live(&live_writes(writes)) {
+            self.end_audition();
         }
     }
 }

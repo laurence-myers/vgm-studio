@@ -373,18 +373,23 @@ impl NativeAudio {
     /// All of them or none: half a patch loaded under a key-on is worse than a
     /// note that does not sound, so a burst the queue has no room for is
     /// dropped whole. That takes a thousand writes waiting on one callback.
-    pub fn write_live(&mut self, writes: &[LiveWrite]) {
+    ///
+    /// Returns whether they were queued, so that the caller's account of what
+    /// the chip holds does not include a burst it never got.
+    #[must_use]
+    pub fn write_live(&mut self, writes: &[LiveWrite]) -> bool {
         if self.controls.live.slots() < writes.len() {
             log::warn!(
                 "the live-write queue is full; dropping {} register write(s)",
                 writes.len()
             );
-            return;
+            return false;
         }
         for &write in writes {
             // Room was checked above, and this is the queue's only producer.
             let _ = self.controls.live.push(write);
         }
+        true
     }
 
     /// The rate the stream actually renders at: `config.frequency` if the
