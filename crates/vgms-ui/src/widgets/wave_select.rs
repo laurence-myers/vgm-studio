@@ -8,7 +8,7 @@
 
 use egui::{Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2};
 
-use super::pan_knob::VALUE_CELL;
+use super::pan_knob::{VALUE_CELL, take_wheel_steps};
 use crate::theme::Palette;
 use crate::theme::bevel::{self, Bevel};
 
@@ -113,14 +113,7 @@ pub(crate) fn show(
         step = -1;
     } else if response.hovered() {
         // Taken, as the knobs take it: the dialog under this scrolls.
-        let scroll = ui.input_mut(|i| core::mem::take(&mut i.smooth_scroll_delta.y));
-        if scroll != 0.0 {
-            let wheel = response.id.with("wheel");
-            let total = ui.data_mut(|d| d.get_temp::<f32>(wheel).unwrap_or(0.0)) + scroll;
-            let whole = (total / WHEEL_POINTS).trunc();
-            ui.data_mut(|d| d.insert_temp(wheel, total - whole * WHEEL_POINTS));
-            step = whole as i16;
-        }
+        step = take_wheel_steps(ui, response.id, WHEEL_POINTS);
     }
     if step != 0 {
         *value = (i16::from((*value).min(max)) + step).rem_euclid(count) as u8;

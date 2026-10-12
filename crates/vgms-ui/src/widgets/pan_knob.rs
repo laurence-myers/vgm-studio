@@ -117,7 +117,7 @@ fn gesture(
         ui.data_mut(|d| d.remove::<f32>(response.id));
     }
     if moved.is_none() && response.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        let scroll = wheel_travel(ui.input(|i| i.smooth_scroll_delta));
         if scroll != 0.0 {
             let mut step = scroll * SCROLL_FRACTION_PER_POINT * range;
             if fine {
@@ -127,6 +127,35 @@ fn gesture(
         }
     }
     moved
+}
+
+/// How far the wheel turned a knob this frame, in points: up raises.
+///
+/// Not simply the vertical delta. egui turns the wheel sideways while Shift is
+/// held -- Shift+scroll is how a page is scrolled horizontally -- so a fine
+/// adjustment arrives on the other axis, and reading `y` alone made Shift+scroll
+/// do nothing at all.
+fn wheel_travel(delta: egui::Vec2) -> f32 {
+    if delta.y == 0.0 { delta.x } else { delta.y }
+}
+
+/// Takes the wheel from whatever else would scroll under a hovered widget, and
+/// returns how many whole steps it has turned since the widget last got one.
+///
+/// The travel is kept per widget (under `id`) until it adds up to a step of
+/// `points_per_step`, so a slow scroll still arrives. Taken rather than read:
+/// the stepped knobs sit in a dialog that scrolls, and a knob that turned
+/// while its page slid away under the pointer would be worse than either.
+pub(crate) fn take_wheel_steps(ui: &mut Ui, id: egui::Id, points_per_step: f32) -> i16 {
+    let scroll = wheel_travel(ui.input_mut(|i| core::mem::take(&mut i.smooth_scroll_delta)));
+    if scroll == 0.0 {
+        return 0;
+    }
+    let wheel = id.with("wheel");
+    let total = ui.data_mut(|d| d.get_temp::<f32>(wheel).unwrap_or(0.0)) + scroll;
+    let whole = (total / points_per_step).trunc();
+    ui.data_mut(|d| d.insert_temp(wheel, total - whole * points_per_step));
+    whole as i16
 }
 
 /// Whether Shift is held: fine-adjust mode, which also lifts the snap detents so
@@ -339,11 +368,13 @@ const VALUE_DIAL: f32 = 26.0;
 const READOUT: egui::Vec2 = vec2(32.0, 16.0);
 /// The row height captions and readouts are set in: the DOS font's.
 const TEXT_ROW: f32 = 16.0;
-/// The fewest points of drag one step of a value knob takes, so a knob with
-/// hundreds of steps still spans in a hand's travel while one with two does
-/// not flip at a twitch.
-const STEP_DRAG_POINTS: f32 = 6.0;
-/// The most points of drag one step takes: a four-way knob's quarter-turn.
+/// The fewest points of drag one step of a value knob takes. Only a knob with
+/// more steps than the continuous knobs' throw has points reaches it -- a
+/// macro's level, which runs either side of zero -- and it is what keeps a
+/// single step from being less than a hand can hold still for.
+const STEP_DRAG_POINTS: f32 = 2.0;
+/// The most points of drag one step takes, so a knob with two or four steps
+/// does not need the whole throw for each: a four-way knob's quarter-turn.
 const STEP_DRAG_POINTS_MAX: f32 = 22.0;
 /// Points of wheel travel per step: half a mouse notch, so a notch is two
 /// steps and a trackpad's glide still lands on single values.
@@ -377,11 +408,8 @@ pub(crate) struct ValueKnob<'a> {
 /// The continuous knobs' [`gesture`] scales by the range, which is right for a
 /// pan and wrong for a two-bit field: a wheel notch there is a third of a
 /// step, and rounds to nothing. Here a step is the unit. Dragging up raises,
-/// about [`STEP_DRAG_POINTS`] a step (more for a knob with few of them), and
-/// the wheel counts steps from an accumulator kept per widget, so a slow
-/// scroll still arrives. Shift slows both. The wheel is *taken*: these knobs
-/// sit in a dialog that scrolls, and a knob that turned while its page slid
-/// away under the pointer would be worse than either.
+/// by [`drag_points_per_step`], and the wheel counts steps from an accumulator
+/// kept per widget ([`take_wheel_steps`]). Shift slows both.
 fn stepped_gesture(
     ui: &mut Ui,
     response: &Response,
@@ -390,18 +418,13 @@ fn stepped_gesture(
     max: i16,
 ) -> Option<i16> {
     let (low, high) = (f32::from(min), f32::from(max));
-    let steps = (high - low).max(1.0);
     let slow = if fine_mode(ui) { FINE_FACTOR } else { 1.0 };
     if response.drag_started() {
         ui.data_mut(|d| d.insert_temp(response.id, f32::from(current)));
     }
     let mut moved = None;
     if response.dragged() {
-        // The whole range in the continuous knobs' throw, held between the two
-        // per-step bounds.
-        let points_per_step = (1.0 / (DRAG_FRACTION_PER_POINT * steps))
-            .clamp(STEP_DRAG_POINTS, STEP_DRAG_POINTS_MAX)
-            * slow;
+        let points_per_step = drag_points_per_step(max - min) * slow;
         let travel = -response.drag_delta().y;
         let raw = ui.data_mut(|d| {
             let seed = d.get_temp::<f32>(response.id).unwrap_or(f32::from(current));
@@ -415,19 +438,21 @@ fn stepped_gesture(
         ui.data_mut(|d| d.remove::<f32>(response.id));
     }
     if moved.is_none() && response.hovered() {
-        let scroll = ui.input_mut(|i| core::mem::take(&mut i.smooth_scroll_delta.y));
-        if scroll != 0.0 {
-            let wheel = response.id.with("wheel");
-            let per_step = STEP_WHEEL_POINTS * slow;
-            let total = ui.data_mut(|d| d.get_temp::<f32>(wheel).unwrap_or(0.0)) + scroll;
-            let whole = (total / per_step).trunc();
-            ui.data_mut(|d| d.insert_temp(wheel, total - whole * per_step));
-            if whole != 0.0 {
-                moved = Some((f32::from(current) + whole).clamp(low, high) as i16);
-            }
+        let steps = take_wheel_steps(ui, response.id, STEP_WHEEL_POINTS * slow);
+        if steps != 0 {
+            moved = Some(current.saturating_add(steps).clamp(min, max));
         }
     }
     moved
+}
+
+/// How many points of drag one step of a knob with `steps` steps takes: the
+/// whole range in the throw the continuous knobs have
+/// ([`DRAG_FRACTION_PER_POINT`]), kept between [`STEP_DRAG_POINTS`] and
+/// [`STEP_DRAG_POINTS_MAX`].
+fn drag_points_per_step(steps: i16) -> f32 {
+    let steps = f32::from(steps.max(1));
+    (1.0 / (DRAG_FRACTION_PER_POINT * steps)).clamp(STEP_DRAG_POINTS, STEP_DRAG_POINTS_MAX)
 }
 
 /// The dial angle of `value` in `min..=max`, radians clockwise from 12 o'clock:
@@ -789,5 +814,112 @@ mod tests {
         assert!(value_angle(0, -63, 63).abs() < 1e-6);
         // Out-of-range values stop at the ends rather than winding past them.
         assert!((value_angle(99, 0, 15) - SWEEP / 2.0).abs() < 1e-6);
+    }
+
+    /// However many steps a knob has, its whole range is within reach of one
+    /// drag: no further than twice the throw the continuous knobs have.
+    #[test]
+    fn a_value_knobs_whole_range_is_one_drag() {
+        let throw = 1.0 / DRAG_FRACTION_PER_POINT;
+        for steps in [1, 3, 7, 15, 63, 126] {
+            let sweep = drag_points_per_step(steps) * f32::from(steps);
+            assert!(sweep <= 2.0 * throw, "{steps} steps take {sweep} points");
+        }
+        // A level's 63 steps are the throw itself, not three of it.
+        assert!((drag_points_per_step(63) * 63.0 - throw).abs() < 1.0);
+        // And a switch with two positions does not need the whole throw to flip.
+        assert!(drag_points_per_step(1) <= STEP_DRAG_POINTS_MAX);
+    }
+
+    /// A lone value knob over `range`, low in a tall window so there is room
+    /// to drag it up through its whole range.
+    fn value_harness(
+        range: core::ops::RangeInclusive<i16>,
+        start: i16,
+    ) -> egui_kittest::Harness<'static, i16> {
+        use vgms_core::config::ThemeChoice;
+        let palette = crate::theme::palette(ThemeChoice::Navy);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(200.0, 600.0))
+            .build_ui_state(
+                move |ui, value: &mut i16| {
+                    ui.add_space(450.0);
+                    let knob = ValueKnob {
+                        caption: Some("Level"),
+                        label: "Level",
+                        range: range.clone(),
+                        default: 0,
+                        format: |value| value.to_string(),
+                        flagged: false,
+                    };
+                    show_value(ui, palette, value, &knob);
+                },
+                start,
+            );
+        harness.run();
+        harness
+    }
+
+    /// The middle of the knob in a [`value_harness`].
+    fn knob_center(harness: &egui_kittest::Harness<'static, i16>) -> Pos2 {
+        use egui_kittest::kittest::Queryable as _;
+        harness.get_by_label("Level").rect().center()
+    }
+
+    #[test]
+    fn dragging_a_level_knob_the_knobs_throw_spans_its_range() {
+        let mut harness = value_harness(0..=63, 0);
+        let center = knob_center(&harness);
+        harness.drag_at(center);
+        harness.run();
+        // A little over the 128-point throw, in strides a frame would see.
+        for stride in 1..=7 {
+            harness.hover_at(center - vec2(0.0, 20.0 * stride as f32));
+            harness.run();
+        }
+        harness.drop_at(center - vec2(0.0, 140.0));
+        harness.run();
+        assert_eq!(*harness.state(), 63);
+    }
+
+    /// The wheel under Shift, which egui delivers as a sideways scroll.
+    fn shift_wheel(harness: &mut egui_kittest::Harness<'static, i16>, points: f32) {
+        harness.event_modifiers(
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, points),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::SHIFT,
+            },
+            egui::Modifiers::SHIFT,
+        );
+        // The wheel is smoothed over a few frames.
+        harness.run_steps(8);
+    }
+
+    #[test]
+    fn the_wheel_steps_a_value_knob_with_or_without_shift() {
+        let mut harness = value_harness(0..=63, 10);
+        let center = knob_center(&harness);
+        harness.hover_at(center);
+        harness.run();
+
+        // A notch up is two steps.
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 2.0 * STEP_WHEEL_POINTS),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(8);
+        assert_eq!(*harness.state(), 12);
+
+        // Under Shift the same turn is fine adjustment: fewer steps, not none.
+        shift_wheel(&mut harness, 10.0 * STEP_WHEEL_POINTS);
+        let fine = *harness.state();
+        assert!(fine > 12, "Shift+scroll must still turn the knob");
+        assert!(fine < 22, "and more slowly than without it: {fine}");
+        shift_wheel(&mut harness, -10.0 * STEP_WHEEL_POINTS);
+        assert!(*harness.state() < fine);
     }
 }
