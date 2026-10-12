@@ -839,6 +839,74 @@ mod tests {
         crate::vgm::file::read("lsl3_score_up.vgm", bytes).unwrap()
     }
 
+    /// The writes `file` makes to a YM3812's registers, in order.
+    fn low_writes(file: &VgmFile) -> Vec<(u8, u8)> {
+        let opl = file.opl().unwrap();
+        (0..opl.len())
+            .filter_map(|index| match opl.instruction(index) {
+                Some(Instruction::Register {
+                    reg,
+                    value,
+                    bank: Some(Bank::Low),
+                }) => Some((reg, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The waveform each operator of a YM3812 is heard with across each of the
+    /// song's waits, in order: what its register holds while waveform select is
+    /// on, and a sine while it is not.
+    ///
+    /// A model of the chip kept apart from the rewrite's own, to check it by --
+    /// and one that sees what reading the instruments back cannot: an operator
+    /// between its notes, and a note already sounding when the chip changes
+    /// under it. A rewrite adds writes but never a wait, so the waits of a song
+    /// and of its rewrite line up one for one.
+    fn heard_waveforms(file: &VgmFile) -> Vec<[u8; 0x16]> {
+        let opl = file.opl().unwrap();
+        let stream = file.stream().unwrap();
+        let mut regs = [0u8; 256];
+        let mut heard = Vec::new();
+        for index in 0..stream.len() {
+            if let Some(Instruction::Register {
+                reg,
+                value,
+                bank: Some(Bank::Low),
+            }) = opl.instruction(index)
+            {
+                regs[usize::from(reg)] = value;
+            }
+            if stream.wait_samples(index) > 0 {
+                let listening = regs[0x01] & WAVEFORM_SELECT_ENABLE != 0;
+                heard.push(core::array::from_fn(|slot| {
+                    if listening {
+                        regs[0xE0 + slot] & 0x03
+                    } else {
+                        0
+                    }
+                }));
+            }
+        }
+        heard
+    }
+
+    /// Asserts that `rewritten` is heard with the waveforms `original` is, at
+    /// every wait, on every operator but `edited` -- the slots of the
+    /// instrument whose waveform the edit changed.
+    fn assert_other_waveforms_unchanged(original: &VgmFile, rewritten: &VgmFile, edited: &[usize]) {
+        let (was, now) = (heard_waveforms(original), heard_waveforms(rewritten));
+        assert_eq!(was.len(), now.len(), "a rewrite adds no wait");
+        for (wait, (was, now)) in was.iter().zip(&now).enumerate() {
+            for slot in (0..0x16).filter(|slot| !edited.contains(slot)) {
+                assert_eq!(
+                    now[slot], was[slot],
+                    "operator slot {slot:#04X} across wait {wait}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_quantity_moves_by_what_the_patch_moved_and_a_choice_is_swapped() {
         let level = op(1, OpField::Level);
@@ -927,7 +995,23 @@ mod tests {
     #[test]
     fn a_waveform_edit_switches_waveform_select_on_wherever_the_register_is_written() {
         let mut song = Song::new(OplType::Opl2);
-        song.load(0, PIANO_MOD, PIANO_CAR, 0x08);
+        // Loaded without its waveform registers: this driver writes those with
+        // the key and nowhere else. (A load that wrote them would be the first
+        // note's own, and would have the switch thrown there, before the key --
+        // by the very path this test is not about.)
+        for (reg, value) in [
+            (0x20, 0x21),
+            (0x40, 0x1A),
+            (0x60, 0xF2),
+            (0x80, 0x53),
+            (0x23, 0x01),
+            (0x43, 0x04),
+            (0x63, 0xF3),
+            (0x83, 0x74),
+            (0xC0, 0x08),
+        ] {
+            song.low(reg, value);
+        }
         for _ in 0..2 {
             // The key first, then the waveform registers, in one burst.
             song.key_on(0)
@@ -951,6 +1035,61 @@ mod tests {
             "the edit is what the chip plays"
         );
         assert!(!reread.patches[0].masked_waveform);
+
+        // And it was switched on inside the burst: after the first key, ahead
+        // of the waveform that needs it.
+        let writes = low_writes(&rewritten);
+        let at = |write: (u8, u8)| writes.iter().position(|&made| made == write);
+        let (key, enable, waveform) = (
+            at((0xB0, 0x31)).expect("the key-on"),
+            at((0x01, 0x20)).expect("waveform select switched on"),
+            at((0xE3, 0x02)).expect("the edited waveform"),
+        );
+        assert!(key < enable && enable < waveform, "{writes:02X?}");
+    }
+
+    /// The switch must not be heard on a note that is already sounding. A
+    /// song that never had waveform select on may hold anything in its
+    /// waveform registers, and a note held across the switch would take up
+    /// whatever its operators' registers hold the moment it is thrown. So
+    /// they are cleared first. Reading the instruments back cannot see this:
+    /// the held note was keyed, and read, before the switch.
+    #[test]
+    fn switching_waveform_select_on_is_not_heard_on_a_note_held_across_it() {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(1, BASS_MOD, BASS_CAR, 0x06);
+        // The bass's driver leaves a waveform in its modulator's register, for
+        // a chip that is not listening.
+        song.low(0xE1, 0x03).key_on(1).wait(500);
+        // The piano is loaded and played with the bass still held under it.
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08).note(0, 1000);
+        song.key_off(1).wait(100);
+        let file = song.file();
+        let set = extract(&file);
+        assert_eq!(set.patches.len(), 2);
+        let (bass, piano) = (set.patches[0].patch, set.patches[1].patch);
+        assert_eq!(bass.get(op(0, OpField::Waveform)), 0, "ignored, so a sine");
+
+        let after = edited(piano, op(1, OpField::Waveform), 2);
+        let (rewritten, _) = apply(&file, &set, &[(1, after)]).unwrap();
+        let reread = extract(&rewritten);
+        assert_eq!(note_shape(&reread), note_shape(&set));
+        assert_eq!(reread.patches[1].patch, after);
+
+        // When the switch is thrown the bass's register already holds a sine.
+        let writes = low_writes(&rewritten);
+        let enable = writes
+            .iter()
+            .position(|&write| write == (0x01, 0x20))
+            .expect("waveform select switched on");
+        let held = writes[..enable]
+            .iter()
+            .rev()
+            .find(|&&(reg, _)| reg == 0xE1)
+            .map(|&(_, value)| value);
+        assert_eq!(held, Some(0x00), "{writes:02X?}");
+        // So nothing but the piano's carrier changes its sound, anywhere.
+        assert_other_waveforms_unchanged(&file, &rewritten, &[0x03]);
     }
 
     /// Switching waveform select on for one instrument must not change another.
