@@ -487,9 +487,9 @@ fn a_macro_is_shown_with_the_lfo_and_the_loose_notes() {
     open_instruments(&mut harness);
     for text in [
         "After the key-on",
-        "Macro, made by 9 of 10 notes",
+        "Macro on 9 of 10 notes",
         "Software vibrato on 9 notes",
-        "1 note makes changes of its own",
+        "1 note has changes of its own",
     ] {
         assert!(
             harness.query_by_label_contains(text).is_some(),

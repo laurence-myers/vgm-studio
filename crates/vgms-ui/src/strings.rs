@@ -798,52 +798,46 @@ pub(crate) fn find_loop_quality_help(shape: &str, match_len: usize) -> String {
 // dialogs/instruments.rs
 // ============================================================================
 
-pub(crate) const INSTRUMENTS_NONE: &str =
-    "No notes are keyed in this song, so there are no instruments to find.";
-pub(crate) const INSTRUMENTS_INTRO: &str = "An instrument is the operator state of a voice at the moment it is keyed. \
-     How loudly a note was played is its velocity, not part of the instrument.";
-pub(crate) const INSTRUMENTS_LEVEL_HOVER: &str = "The carrier level the notes were played at, loudest to quietest. \
-     0 is full volume; each step is 0.75 dB quieter.";
+pub(crate) const INSTRUMENTS_NONE: &str = "This song keys no notes, so it has no instruments.";
+pub(crate) const INSTRUMENTS_INTRO: &str = "An instrument is a voice's operator settings at key-on. \
+     Volume is velocity, not part of it.";
+pub(crate) const INSTRUMENTS_LEVEL_HOVER: &str =
+    "Carrier level of its notes, loudest to quietest. 0 is loudest; each step is 0.75 dB.";
 pub(crate) const INSTRUMENTS_MERGE_CAPTION: &str = "Treat modulator level as volume";
-pub(crate) const INSTRUMENTS_MERGE_HOVER: &str = "Some drivers scale the modulator with velocity as well as the carrier, \
-     which makes every velocity look like another instrument. Tick this to fold them. \
-     The list is read again, so unapplied edits are dropped.";
-pub(crate) const INSTRUMENTS_FIELD_MUTATED: &str =
-    "The song changes this field while a note is sounding.";
+pub(crate) const INSTRUMENTS_MERGE_HOVER: &str = "Folds instruments that differ only in modulator level, for drivers that scale it \
+     with velocity. Re-reads the song: unapplied edits are lost.";
+pub(crate) const INSTRUMENTS_FIELD_MUTATED: &str = "The song changes this mid-note.";
 pub(crate) const INSTRUMENTS_MASKED_WAVEFORM: &str =
-    "The chip's mode masked a waveform the song asked for; what is shown is what was heard.";
+    "The chip's mode masked the waveform the song asked for; shown as heard.";
 pub(crate) const INSTRUMENTS_ASSUMED_DEFAULTS: &str =
-    "The song never wrote some of this instrument's registers; they count as zero.";
-pub(crate) const INSTRUMENTS_FEEDBACK_HOVER: &str =
-    "How much of operator 1's output feeds back into itself.";
+    "Some registers were never written; they read as zero.";
+pub(crate) const INSTRUMENTS_FEEDBACK_HOVER: &str = "How much operator 1 modulates itself.";
 pub(crate) const INSTRUMENTS_CONNECTION_HOVER: &str =
-    "How the operators are wired: off, each modulates the next; on, they sound side by side.";
+    "Off: each operator modulates the next. On: they sound side by side.";
 pub(crate) const INSTRUMENTS_AUDITION_HOVER: &str =
-    "Play this instrument once, as edited, at the pitch the song first played it loudest.";
-pub(crate) const INSTRUMENTS_RESET_HOVER: &str = "Put this instrument back as the song has it.";
+    "Play one note, as edited, at the pitch the song plays it.";
+pub(crate) const INSTRUMENTS_RESET_HOVER: &str = "Undo this instrument's edits.";
 pub(crate) const INSTRUMENTS_EXPORT_HOVER: &str =
-    "Save this instrument, as edited, in the format chosen beside its name.";
-pub(crate) const INSTRUMENTS_EXPORT_FORMAT_HOVER: &str = "OPLI is what ADLplug, discoDSP OPL and OPL3 Bank Editor load. \
-     A Furnace instrument also carries the macro, resampled to Furnace's 60 Hz tick.";
-pub(crate) const INSTRUMENTS_EXPORT_ALL_HOVER: &str = "Save every instrument, as edited, as one WOPL bank: melodic instruments in order of \
-     first appearance, rhythm-mode drums at their General MIDI keys.";
+    "Save this instrument, as edited, in the chosen format.";
+pub(crate) const INSTRUMENTS_EXPORT_FORMAT_HOVER: &str = "OPLI: ADLplug, discoDSP OPL, OPL3 Bank Editor. \
+     Furnace: also carries the macro, at Furnace's 60 Hz tick.";
+pub(crate) const INSTRUMENTS_EXPORT_ALL_HOVER: &str = "Save every instrument, as edited, as one WOPL bank: melodic in order of appearance, \
+     drums at their General MIDI keys.";
 pub(crate) const APP_STATUS_INSTRUMENTS_OPL_ONLY: &str =
     "Instruments are read from OPL2 and OPL3 songs only.";
-pub(crate) const INSTRUMENTS_APPLY_HOVER: &str = "Rewrite the song so every note of each edited instrument plays the edit. \
-     Volume and anything the song changes mid-note keep their shape. Undoable.";
+pub(crate) const INSTRUMENTS_APPLY_HOVER: &str = "Rewrite every note of each edited instrument. \
+     Volume and mid-note changes keep their shape. Undoable.";
 pub(crate) const INSTRUMENTS_REPLACE_HOVER: &str =
-    "Load an OPLI instrument file over this instrument. It must be the same kind of voice.";
-pub(crate) const INSTRUMENTS_DRO_CONVERTS: &str = "A DRO cannot store an instrument edit: applying one turns this song into a VGM, \
-     as Convert to VGM would.";
-pub(crate) const INSTRUMENTS_MOTION_HOVER: &str = "What the song does to this instrument's registers while a note is held. \
-     A macro is what nearly every note does, at the same moment: part of the instrument. \
-     The rest is performance.";
-pub(crate) const INSTRUMENTS_MACRO_LEVEL_HOVER: &str = "How far the level moves from the note's own at this step: \
-     positive is quieter, each step 0.75 dB. The same at any velocity.";
+    "Load an OPLI file over this instrument. It must be the same kind of voice.";
+pub(crate) const INSTRUMENTS_DRO_CONVERTS: &str = "Applying an edit turns this song into a VGM.";
+pub(crate) const INSTRUMENTS_MOTION_HOVER: &str = "Register changes while a note is held. A macro is what nearly every note does at the \
+     same tick; the rest is performance.";
+pub(crate) const INSTRUMENTS_MACRO_LEVEL_HOVER: &str =
+    "Level change from the note's own: positive is quieter, 0.75 dB a step.";
 pub(crate) const INSTRUMENTS_MACRO_VALUE_HOVER: &str = "The value the field takes at this step.";
 
 pub(crate) fn instruments_macro(carriers: usize, notes: usize, tick_ms: f64) -> String {
-    format!("Macro, made by {carriers} of {notes} notes. One tick is {tick_ms:.1} ms.")
+    format!("Macro on {carriers} of {notes} notes. Tick: {tick_ms:.1} ms.")
 }
 pub(crate) fn instruments_lfo(
     kind: vgms_core::opl_patch::macros::LfoKind,
@@ -854,7 +848,7 @@ pub(crate) fn instruments_lfo(
 ) -> String {
     use vgms_core::opl_patch::macros::LfoKind;
     let unit = match kind {
-        LfoKind::Vibrato => "frequency-number units",
+        LfoKind::Vibrato => "F-number units",
         LfoKind::Tremolo => "level steps",
     };
     let notes = if notes == 1 {
@@ -863,16 +857,15 @@ pub(crate) fn instruments_lfo(
         format!("{notes} notes")
     };
     format!(
-        "Software {} on {notes}: {depth} {unit} deep, every {period_ticks} ticks ({period_ms} ms). \
-         Left as the song has it.",
+        "Software {} on {notes}: {depth} {unit} deep, every {period_ticks} ticks ({period_ms} ms).",
         kind.name()
     )
 }
 pub(crate) fn instruments_loose_notes(notes: usize) -> String {
     if notes == 1 {
-        "1 note makes changes of its own, which are left as they are.".to_owned()
+        "1 note has changes of its own.".to_owned()
     } else {
-        format!("{notes} notes make changes of their own, which are left as they are.")
+        format!("{notes} notes have changes of their own.")
     }
 }
 pub(crate) const APP_STATUS_INSTRUMENTS_UNCHANGED: &str =
@@ -880,13 +873,10 @@ pub(crate) const APP_STATUS_INSTRUMENTS_UNCHANGED: &str =
 pub(crate) const APP_INSTRUMENTS_APPLIED_TITLE: &str = "Instruments applied";
 
 pub(crate) fn instruments_edit_mutated(fields: &str) -> String {
-    format!(
-        "You changed something the song itself changes mid-note ({fields}). \
-         The song's own changes still happen, so the edit will not hold for the whole note."
-    )
+    format!("The song also changes {fields} mid-note, so that edit will not hold for a whole note.")
 }
 pub(crate) fn instruments_wrong_kind(found: &str, wanted: &str) -> String {
-    format!("That file holds a {found} instrument; the one selected is a {wanted} voice.")
+    format!("That file holds a {found} instrument; this one is a {wanted} voice.")
 }
 pub(crate) fn app_status_instruments_applied(
     instruments: usize,
@@ -951,7 +941,7 @@ pub(crate) fn instruments_families(families: usize, patches: usize) -> String {
     } else {
         format!("{families} groups")
     };
-    format!("{patches} of these fall into {groups} that differ only in modulator level.")
+    format!("{patches} of these form {groups} differing only in modulator level.")
 }
 pub(crate) fn instruments_mutated(notes: usize, fields: &str) -> String {
     let notes = if notes == 1 {
@@ -959,7 +949,7 @@ pub(crate) fn instruments_mutated(notes: usize, fields: &str) -> String {
     } else {
         format!("{notes} notes")
     };
-    format!("The song changes this instrument mid-note on {notes}: {fields}.")
+    format!("Changed mid-note on {notes}: {fields}.")
 }
 
 // ============================================================================
