@@ -11,10 +11,18 @@ The app is one egui canvas with no DOM to select, so the specs do not click
 pixels. An `-E2e` build installs a debug-only hook, `window.__vgms_e2e`, with:
 
 - `dispatch(name, arg)` — queue an [`Action`] to run on the next frame (drained
-  by `VgmStudioApp::e2e_enqueue_action`).
+  by `VgmStudioApp::e2e_enqueue_action`). One name is not an action:
+  `TypingKeyboard` switches the Instruments dialog's typing keyboard on or off,
+  which is the dialog's own toggle.
 - `state()` — a JSON snapshot of the state the specs assert on
   (`VgmStudioApp::e2e_snapshot`): loaded document, row count, playing, status,
-  active tab, alert/dialog, and the open pack's tracks/images.
+  active tab, alert/dialog, the notes the typing keyboard is holding, and the
+  open pack's tracks/images.
+
+The exception to "do not click pixels" is the keyboard itself.
+`typing-keyboard.spec.js` presses real keys (`page.keyboard`), because what it
+pins is what the browser's key events say and what the app makes of them: which
+key a key is when Shift changes what it types.
 
 The hook is installed inside eframe's creator, which only runs once the
 wgpu/WebGL canvas is up — so `waitForFunction(() => window.__vgms_e2e)` doubles

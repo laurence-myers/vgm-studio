@@ -859,6 +859,33 @@ fn the_typing_keyboard_keys_a_note_and_lets_it_go() {
     assert!(handles.audio.borrow().live_writes.len() > before);
 }
 
+/// What the web e2e specs drive the keyboard through: the toggle switched by
+/// the hook, and the held notes read off the snapshot.
+#[test]
+fn the_e2e_hook_switches_the_keyboard_on_and_reports_its_notes() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    // With no dialog up there is nothing to switch.
+    harness.state_mut().e2e_set_typing_keyboard(true);
+    open_instruments(&mut harness);
+    harness.key_down(Key::Q);
+    harness.run_steps(3);
+    assert!(harness.state().e2e_snapshot().keyboard_notes.is_empty());
+    harness.key_up(Key::Q);
+    harness.run_steps(3);
+
+    harness.state_mut().e2e_set_typing_keyboard(true);
+    harness.run_steps(12);
+    assert!(harness.query_by_label("Piano").is_some());
+    harness.key_down(Key::Q);
+    harness.key_down(Key::E);
+    harness.run_steps(3);
+    assert_eq!(harness.state().e2e_snapshot().keyboard_notes, [72, 76]);
+
+    harness.state_mut().e2e_set_typing_keyboard(false);
+    harness.run_steps(12);
+    assert!(harness.state().e2e_snapshot().keyboard_notes.is_empty());
+}
+
 #[test]
 fn the_keyboard_plays_chords_and_the_sharps() {
     let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());

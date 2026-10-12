@@ -255,7 +255,7 @@ impl InstrumentsDialog {
     }
 
     /// The MIDI notes being played, lowest first.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "e2e"))]
     pub(crate) fn held_notes(&self) -> Vec<u8> {
         let mut notes: Vec<u8> = self.held.iter().map(|&(_, note)| note).collect();
         notes.sort_unstable();

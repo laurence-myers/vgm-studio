@@ -99,7 +99,9 @@ fn build_app(
             crate::media::MediaSessionApp::attach(app, cc.egui_ctx.clone())
         }
     };
-    Ok(boxed)
+    // Outermost, whichever it wraps: every key event is told where its key
+    // is before the app sees it (see `keys`).
+    Ok(crate::keys::PlacedKeys::attach(boxed, cc.egui_ctx.clone()))
 }
 
 /// Fetches the CJK fallback font's bytes from [`CJK_FONT_URL`]. `Err` on any
@@ -176,7 +178,7 @@ mod e2e {
     /// and request the frame that drains them.
     struct Handle {
         app: Rc<RefCell<VgmStudioApp>>,
-        ctx: eframe::egui::Context,
+        ctx: egui::Context,
     }
 
     thread_local! {
@@ -188,7 +190,7 @@ mod e2e {
     struct SharedApp(Rc<RefCell<VgmStudioApp>>);
 
     impl eframe::App for SharedApp {
-        fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             eframe::App::ui(&mut *self.0.borrow_mut(), ui, frame);
         }
 
@@ -198,7 +200,7 @@ mod e2e {
     }
 
     /// Wraps `app` so `window.__vgms_e2e` can drive it, and installs the hook.
-    pub(crate) fn attach(app: VgmStudioApp, ctx: eframe::egui::Context) -> Box<dyn eframe::App> {
+    pub(crate) fn attach(app: VgmStudioApp, ctx: egui::Context) -> Box<dyn eframe::App> {
         let app = Rc::new(RefCell::new(app));
         E2E.with(|slot| {
             *slot.borrow_mut() = Some(Handle {
@@ -234,18 +236,28 @@ mod e2e {
     }
 
     /// Queues an action (named as its `Action` variant) to run next frame.
+    ///
+    /// One name is not an action: `TypingKeyboard` switches the Instruments
+    /// dialog's typing keyboard, which is the dialog's own toggle.
     fn dispatch(name: String, arg: JsValue) -> Result<(), JsValue> {
-        let action = map_action(&name, &arg).map_err(|message| JsValue::from_str(&message))?;
+        let action = if name == "TypingKeyboard" {
+            None
+        } else {
+            Some(map_action(&name, &arg).map_err(|message| JsValue::from_str(&message))?)
+        };
         E2E.with(|slot| -> Result<(), JsValue> {
             let borrow = slot.borrow();
             let handle = borrow
                 .as_ref()
                 .ok_or_else(|| JsValue::from_str("e2e app not initialised"))?;
-            handle
+            let mut app = handle
                 .app
                 .try_borrow_mut()
-                .map_err(|_| JsValue::from_str("e2e app is busy rendering"))?
-                .e2e_enqueue_action(action);
+                .map_err(|_| JsValue::from_str("e2e app is busy rendering"))?;
+            match action {
+                Some(action) => app.e2e_enqueue_action(action),
+                None => app.e2e_set_typing_keyboard(arg.as_bool().unwrap_or(true)),
+            }
             // Wake the loop so the queued action drains promptly.
             handle.ctx.request_repaint();
             Ok(())
@@ -281,6 +293,9 @@ mod e2e {
             // Edit
             "Undo" => Action::Edit(EditAction::Undo),
             "Redo" => Action::Edit(EditAction::Redo),
+            "OpenInstruments" => Action::Edit(EditAction::OpenInstruments {
+                merge_modulator_level: false,
+            }),
             "Status" => Action::Ui(UiAction::Status(arg.as_string().unwrap_or_default())),
             // Playback
             "Play" => Action::Playback(PlaybackAction::Play),
@@ -383,6 +398,11 @@ mod e2e {
             "dialogOpen",
             &JsValue::from_bool(snapshot.dialog_open),
         );
+        let notes = js_sys::Array::new();
+        for &note in &snapshot.keyboard_notes {
+            notes.push(&JsValue::from_f64(f64::from(note)));
+        }
+        set(&obj, "keyboardNotes", &notes);
         match &snapshot.pack {
             Some(pack) => {
                 let pobj = js_sys::Object::new();

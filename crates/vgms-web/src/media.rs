@@ -65,7 +65,7 @@ impl MediaSessionApp {
     /// when the session was set up, or the plain app boxed otherwise (a browser
     /// without `mediaSession`, or one that refused).
     #[must_use]
-    pub(crate) fn attach(app: VgmStudioApp, ctx: eframe::egui::Context) -> Box<dyn eframe::App> {
+    pub(crate) fn attach(app: VgmStudioApp, ctx: egui::Context) -> Box<dyn eframe::App> {
         let sink = app.media_keys();
         // Each handler posts its command and wakes the paused egui loop.
         let handler = |command: TransportCommand| {
@@ -96,7 +96,7 @@ impl MediaSessionApp {
 }
 
 impl eframe::App for MediaSessionApp {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.inner.ui(ui, frame);
         // Keep the browser's session state in step so it shows the controls and
         // routes their buttons.

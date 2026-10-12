@@ -502,6 +502,9 @@ pub struct E2eSnapshot {
     pub alert: Option<String>,
     /// Whether any dialog window is open.
     pub dialog_open: bool,
+    /// The MIDI notes the Instruments dialog's typing keyboard is holding,
+    /// lowest first; empty with no dialog up.
+    pub keyboard_notes: Vec<u8>,
     /// The open pack project, if any.
     pub pack: Option<E2ePackSnapshot>,
 }

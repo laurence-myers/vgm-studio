@@ -105,6 +105,20 @@ impl VgmStudioApp {
         self.e2e_actions.push_back(action);
     }
 
+    /// Switches the Instruments dialog's typing keyboard on or off, as its
+    /// toggle does. The toggle is the dialog's own state and no [`Action`], and
+    /// the e2e specs do not click pixels, so this is how one reaches it: the
+    /// keys it then presses are real ones, which is what such a spec is for.
+    /// Nothing, with no dialog up. Test / `e2e` builds only.
+    #[cfg(any(test, feature = "e2e"))]
+    pub fn e2e_set_typing_keyboard(&mut self, on: bool) {
+        if let Some(dialog) = self.dialogs.instruments.as_mut() {
+            let mut view = dialog.view();
+            view.keyboard = on;
+            dialog.set_view(view);
+        }
+    }
+
     /// A read-only snapshot of the state the e2e specs assert on. Pure (no
     /// `Context`), so the web hook (`window.__vgms_e2e.state`) can call it between
     /// frames. Test / `e2e` builds only.
@@ -126,6 +140,12 @@ impl VgmStudioApp {
             },
             alert: self.alerts.front().map(|alert| alert.message.clone()),
             dialog_open: self.dialogs.any_open(),
+            keyboard_notes: self
+                .dialogs
+                .instruments
+                .as_ref()
+                .map(InstrumentsDialog::held_notes)
+                .unwrap_or_default(),
             pack: self.pack.as_ref().map(|pack| E2ePackSnapshot {
                 name: pack.folder_name.clone(),
                 dirty: pack.dirty,

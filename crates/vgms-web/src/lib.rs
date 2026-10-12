@@ -18,6 +18,11 @@ mod generations;
 
 #[cfg(target_arch = "wasm32")]
 mod js;
+// Where each key is, which eframe's web backend does not say. The filling-in is
+// buildable natively for the same reason as `generations`; the DOM listener
+// inside it is wasm-only.
+#[cfg(any(target_arch = "wasm32", test))]
+mod keys;
 // The media-session integration wraps the release app; an `e2e` build wraps the
 // app in the test hook instead (see `runner`), so it is never used -- and so not
 // compiled -- there.
