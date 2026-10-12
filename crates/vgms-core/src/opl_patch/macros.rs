@@ -17,8 +17,10 @@
 //! and at least two do: one note cannot tell a habit from a gesture. A note
 //! *carries* the macro when it makes exactly the macro's steps for as long as
 //! it lasts and nothing else, so a short note is a prefix of the macro, not a
-//! vote against it. And a patch has a macro at all only when nine in ten of its
-//! notes carry it.
+//! vote against it. A step stays in the macro only while at least two notes
+//! that carry the whole of it make that step -- otherwise it would be carried
+//! only by notes too short to show it. And a patch has a macro at all only when
+//! nine in ten of its notes carry it.
 //!
 //! A level step is stored as its distance from the note's own level, since the
 //! level itself moves with velocity ([`MacroStep::is_relative`]).
@@ -370,11 +372,33 @@ pub fn analyse(set: &PatchSet) -> MotionSet {
             })
             .collect();
 
-        let steps = consensus(&timelines);
-        let carrying: Vec<bool> = timelines
-            .iter()
-            .map(|(note_steps, length)| !steps.is_empty() && carries(note_steps, *length, &steps))
-            .collect();
+        // The consensus is taken step by step, so it can agree on steps that no
+        // one note makes *together*: two long notes that match at one tick and
+        // part ways at the next leave a step neither of them carries, and the
+        // only "carriers" are notes too short to reach it. A step is in the
+        // macro only if notes that carry the whole macro make it -- and taking
+        // one out changes who carries, so this settles by repetition.
+        let mut steps = consensus(&timelines);
+        let carrying = loop {
+            let carrying: Vec<bool> = timelines
+                .iter()
+                .map(|(note_steps, length)| {
+                    !steps.is_empty() && carries(note_steps, *length, &steps)
+                })
+                .collect();
+            let before = steps.len();
+            steps.retain(|step| {
+                let made = timelines
+                    .iter()
+                    .zip(&carrying)
+                    .filter(|&((note_steps, _), &carries)| carries && note_steps.contains(step))
+                    .count();
+                made >= 2
+            });
+            if steps.len() == before {
+                break carrying;
+            }
+        };
         let carriers = carrying.iter().filter(|&&carries| carries).count();
         let patch_macro = (carriers > 0 && carriers * 10 >= members.len() * 9)
             .then_some(PatchMacro { steps, carriers });
@@ -536,6 +560,33 @@ mod tests {
         assert_eq!(motion.patches[0].patch_macro, None);
         assert_eq!(motion.patches[0].loose_notes, 4);
         assert_eq!(motion.carries, [false; 4]);
+    }
+
+    /// Two long notes agree on a step and then part ways; every other note is
+    /// too short to reach it. Step by step that is a consensus, but no note
+    /// makes those steps *as a macro* -- and a macro carried only by notes that
+    /// never get as far as its first step is no macro.
+    #[test]
+    fn a_step_only_short_notes_would_carry_is_not_a_macro() {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08);
+        for _ in 0..20 {
+            song.low(0x43, 0).key_on(0).wait(TICK).key_off(0).wait(TICK);
+        }
+        for own in [9, 14] {
+            song.low(0x43, 0).key_on(0).wait(TICK * 5);
+            // The same step on both...
+            song.low(0x43, 4).wait(TICK);
+            // ...then one of their own.
+            song.low(0x43, own).wait(TICK * 3);
+            song.key_off(0).wait(TICK);
+        }
+        let set = song.extract();
+        assert_eq!(set.patches.len(), 1);
+        let motion = analyse(&set);
+        assert_eq!(motion.patches[0].patch_macro, None);
+        assert_eq!(motion.patches[0].loose_notes, 2);
+        assert!(motion.carries.iter().all(|&carries| !carries));
     }
 
     #[test]

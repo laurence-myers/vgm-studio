@@ -62,6 +62,79 @@ fn first_difference(
     text
 }
 
+/// Edits the first step of the first macro in `file` and edits it back,
+/// checking the notes survive and -- where nothing was clamped and the macro
+/// is still the same macro afterwards -- that the stream returns exactly.
+/// Returns whether the song had a macro to try it on.
+fn macro_round_trip(file: &vgms_core::VgmFile, set: &PatchSet, path: &std::path::Path) -> bool {
+    let motion = macros::analyse(set);
+    let Some((patch, found)) = motion
+        .patches
+        .iter()
+        .enumerate()
+        .find_map(|(patch, moves)| Some((patch, moves.patch_macro.as_ref()?)))
+    else {
+        return false;
+    };
+    let was = found.steps[0].value;
+    // One step either way that stays inside the field.
+    let value = if found.steps[0].is_relative() || was == 0 {
+        was + 1
+    } else {
+        was - 1
+    };
+    let edit = rewrite::MacroEdit {
+        patch,
+        step: 0,
+        value,
+    };
+    let (edited, forward) = rewrite::apply_with_macros(file, set, &[], &[edit])
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    // Something changes -- unless the step was already at the end of the
+    // field's range on every note (a fade to silence cannot go one quieter),
+    // which the rewrite reports as clamped.
+    assert!(
+        forward.rewritten > 0 || forward.clamped > 0,
+        "{}: {forward:?}",
+        path.display()
+    );
+    let reread = extract_vgm(&edited, set.options).expect("still an OPL song");
+    assert_eq!(note_shape(&reread), note_shape(set), "{}", path.display());
+
+    // Only where the edit left the same patches with the same macro shape is
+    // there a step to edit back.
+    let after = macros::analyse(&reread);
+    let same_shape = reread.patches.len() == set.patches.len()
+        && after.patches[patch]
+            .patch_macro
+            .as_ref()
+            .is_some_and(|now| {
+                now.steps.len() == found.steps.len()
+                    && now.carriers == found.carriers
+                    && now.steps[0].tick == found.steps[0].tick
+                    && now.steps[0].field == found.steps[0].field
+                    && now.steps[0].value == value
+            });
+    if same_shape {
+        let back = rewrite::MacroEdit {
+            patch,
+            step: 0,
+            value: was,
+        };
+        let (restored, undone) = rewrite::apply_with_macros(&edited, &reread, &[], &[back])
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        if forward.clamped == 0 && undone.clamped == 0 && forward.injected == 0 {
+            assert!(
+                restored.stream().unwrap().raw() == file.stream().unwrap().raw(),
+                "{}: editing a macro step back did not restore the stream ({forward:?}, {undone:?})\n{}",
+                path.display(),
+                first_difference(file, &edited, &restored)
+            );
+        }
+    }
+    true
+}
+
 /// Edits the first instrument of `file` and edits it back, checking that the
 /// notes survive both and that the song returns. Returns whether the rewrite
 /// had to add writes (a driver that shares registers between instruments).
@@ -140,6 +213,7 @@ fn every_opl_file_in_the_corpus_extracts() {
         let (mut with_macros, mut macros, mut with_vibrato, mut with_tremolo) = (0, 0, 0, 0);
         let mut edited = 0usize;
         let mut edits_that_added = 0usize;
+        let (mut macro_tries, mut macros_edited) = (0usize, 0usize);
         for relative in index.files(chip) {
             let path = root.join(relative);
             let Ok(bytes) = std::fs::read(&path) else {
@@ -222,6 +296,11 @@ fn every_opl_file_in_the_corpus_extracts() {
                 edited += 1;
                 edits_that_added += usize::from(edit_round_trip(&file, &set, &path));
             }
+            // And a macro step, wherever there is one.
+            if found > 0 && macro_tries.is_multiple_of(3) {
+                macros_edited += usize::from(macro_round_trip(&file, &set, &path));
+            }
+            macro_tries += usize::from(found > 0);
         }
         if files == 0 {
             println!("{:<8} no OPL-only corpus files", chip.name());
@@ -248,6 +327,7 @@ fn every_opl_file_in_the_corpus_extracts() {
         println!(
             "         {edited} files edited and restored; {edits_that_added} needed writes added (instruments sharing registers)"
         );
+        println!("         {macros_edited} files had a macro step edited and restored");
         println!("         the ten with the most patches:");
         for (patches, notes, path) in counts.iter().rev().take(10) {
             println!(
