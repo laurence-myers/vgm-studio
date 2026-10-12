@@ -78,6 +78,14 @@ impl Song {
         self.low(0xB0 + channel, 0x11)
     }
 
+    /// One row of another stream, as its raw command bytes, lasting `samples`.
+    pub(crate) fn row(&mut self, raw: &[u8], samples: u32) -> &mut Self {
+        self.stream.extend_from_slice(raw);
+        self.samples += samples;
+        self.rows += 1;
+        self
+    }
+
     /// A note of a patch that is already loaded.
     pub(crate) fn note(&mut self, channel: u8, samples: u16) -> &mut Self {
         self.key_on(channel)
