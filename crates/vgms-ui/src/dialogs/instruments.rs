@@ -141,6 +141,10 @@ impl HeldBy {
 
 /// One thing the keyboard or the piano strip did this frame.
 enum KeyboardEvent {
+    /// A key was reported down -- struck or repeating, a note's or not --
+    /// where it is and under what name. A key that is being held may be
+    /// going by another name since.
+    Named { place: egui::Key, typed: egui::Key },
     /// A key or the pointer went down on a note.
     Down(HeldBy, u8),
     /// A key came up: where it is, and what it types now -- `None` when the
@@ -195,6 +199,11 @@ pub struct InstrumentsDialog {
     /// The notes being played, with what holds each down. Two keys can hold
     /// one note; it sounds until the last of them lets go.
     held: Vec<(HeldBy, u8)>,
+    /// The other names a held key has gone down under since it was struck,
+    /// as `(place, name)`: its repeats, once Shift has changed what it types.
+    /// egui files each name as a key of its own, so each has to be let go of
+    /// when the key is.
+    renamed: Vec<(egui::Key, egui::Key)>,
     /// The patch the notes being held were last sent, to notice a knob being
     /// turned under them.
     sounding: Option<OplPatch>,
@@ -237,6 +246,7 @@ impl InstrumentsDialog {
             converts,
             view: InstrumentsView::default(),
             held: Vec::new(),
+            renamed: Vec::new(),
             sounding: None,
             name_focused: false,
             pointer_key: None,
@@ -264,6 +274,7 @@ impl InstrumentsDialog {
             // Switched off under held keys: nothing is left to let them go.
             if !self.held.is_empty() {
                 self.held.clear();
+                self.renamed.clear();
                 self.sounding = None;
                 actions.push(Action::Playback(PlaybackAction::KeyboardSilence));
             }
@@ -296,6 +307,8 @@ impl InstrumentsDialog {
                     });
                     continue;
                 }
+                // Whatever else it is, it is a name the key is down under.
+                happened.push(KeyboardEvent::Named { place, typed: *key });
                 // Not the repeats of a held key, not a shortcut, and not while
                 // a name is being typed.
                 if *repeat
@@ -347,6 +360,18 @@ impl InstrumentsDialog {
         let mut misnamed: Vec<egui::Key> = Vec::new();
         for event in happened {
             let lifted = match event {
+                KeyboardEvent::Named { place, typed } => {
+                    let held_as = self.held.iter().find_map(|&(held, _)| match held {
+                        HeldBy::Key { place: p, typed } if p == place => Some(typed),
+                        _ => None,
+                    });
+                    if held_as.is_some_and(|first| first != typed)
+                        && !self.renamed.contains(&(place, typed))
+                    {
+                        self.renamed.push((place, typed));
+                    }
+                    continue;
+                }
                 KeyboardEvent::Down(by, note) => {
                     let already = self.held.iter().any(|&(held, _)| held.is(by));
                     if note <= vgms_core::opl_patch::live::NOTE_MAX && !already {
@@ -367,14 +392,21 @@ impl InstrumentsDialog {
                     let at = self.held.iter().position(
                         |&(held, _)| matches!(held, HeldBy::Key { place: p, .. } if p == place),
                     );
-                    // It went down under one name and came up under another:
-                    // egui files keys by name, and would go on believing the
-                    // first held -- every later press of it a repeat.
-                    if let (Some(at), Some(now)) = (at, typed)
-                        && let HeldBy::Key { typed: was, .. } = self.held[at].0
-                        && was != now
+                    // egui files keys by name, and lets go of the one name a
+                    // key comes up under. Any other it went down under --
+                    // when it was struck, or repeating since -- egui would
+                    // go on believing held, and every later press under that
+                    // name a repeat.
+                    if let Some(at) = at
+                        && let HeldBy::Key { typed: first, .. } = self.held[at].0
                     {
-                        misnamed.push(was);
+                        let since = self.renamed.iter().filter(|&&(p, _)| p == place);
+                        misnamed.extend(
+                            core::iter::once(first)
+                                .chain(since.map(|&(_, name)| name))
+                                .filter(|&name| Some(name) != typed),
+                        );
+                        self.renamed.retain(|&(p, _)| p != place);
                     }
                     at
                 }

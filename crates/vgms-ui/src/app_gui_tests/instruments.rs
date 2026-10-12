@@ -967,6 +967,44 @@ fn a_key_is_let_go_by_where_it_is_not_by_what_it_types() {
     assert!(held_notes(&harness).is_empty());
 }
 
+/// A key held long enough to repeat goes on being reported, and if Shift goes
+/// down meanwhile its repeats arrive under the shifted name -- which egui
+/// files as a second key held. Letting go of Shift and then of the key
+/// releases the first name only. The second must not be left down: the next
+/// Shift+`;` would be taken for one more repeat of it, and play nothing.
+#[test]
+fn a_held_key_renamed_by_its_own_repeats_leaves_no_name_behind() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    open_instruments(&mut harness);
+    toggle_keyboard(&mut harness);
+
+    harness.event(semicolon_key(Key::Semicolon, true));
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [75]);
+    // Shift goes down under it: the key repeats, as `:` now. Not a new note.
+    harness.event(semicolon_key(Key::Colon, true));
+    harness.event(semicolon_key(Key::Colon, true));
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [75]);
+    // Shift is let go, then the key, which comes up as `;` again.
+    harness.event(semicolon_key(Key::Semicolon, false));
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+    let down = harness.ctx.input(|input| input.keys_down.clone());
+    assert!(
+        !down.contains(&Key::Colon) && !down.contains(&Key::Semicolon),
+        "{down:?}"
+    );
+
+    // So the key plays the next time, whichever name it goes down under.
+    harness.event(semicolon_key(Key::Colon, true));
+    harness.run_steps(3);
+    assert_eq!(held_notes(&harness), [75]);
+    harness.event(semicolon_key(Key::Colon, false));
+    harness.run_steps(3);
+    assert!(held_notes(&harness).is_empty());
+}
+
 #[test]
 fn losing_the_window_lets_go_of_every_key() {
     let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
