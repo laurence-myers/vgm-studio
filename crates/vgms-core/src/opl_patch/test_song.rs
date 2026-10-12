@@ -104,6 +104,20 @@ impl Song {
     }
 }
 
+/// One 60 Hz tick, in samples.
+pub(crate) const TICK: u16 = 735;
+
+/// A note on channel 1 with a software envelope: the carrier's level stepped
+/// down by `depth` on each of the first three ticks, then held for `hold`
+/// ticks. The level is reset before the key-on, as a driver resets it.
+pub(crate) fn enveloped_note(song: &mut Song, level: u8, depth: u8, hold: u16) {
+    song.low(0x43, level).key_on(0);
+    for step in 1..=3 {
+        song.wait(TICK).low(0x43, level + step * depth);
+    }
+    song.wait(TICK * hold).key_off(0).wait(TICK * 4);
+}
+
 pub(crate) fn extract(file: &VgmFile) -> PatchSet {
     extract_vgm(file, ExtractOptions::default()).unwrap()
 }

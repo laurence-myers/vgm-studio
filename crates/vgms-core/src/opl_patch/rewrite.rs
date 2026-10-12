@@ -48,9 +48,10 @@
 //! disagree on a register the original had agreeing, the difference is written
 //! at the loop point -- a no-op on the way in, a correction on the way round.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::extract::{NoteInstance, PatchId, PatchSet, extract_vgm};
+use super::macros::{self, MacroStep};
 use super::patch::{OpField, OplPatch, PatchField};
 use super::slots::{
     CHANNEL_COUNT, ChannelId, FEEDBACK_CONNECTION, OPERATOR_REGISTERS, OPL3_ENABLE,
@@ -127,6 +128,37 @@ pub fn apply(
     set: &PatchSet,
     edits: &[(PatchId, OplPatch)],
 ) -> Result<(VgmFile, RewriteReport)> {
+    apply_with_macros(file, set, edits, &[])
+}
+
+/// One change to a patch's macro ([`macros::analyse`]): the step at index
+/// `step` of `patch`'s macro takes `value` instead -- a distance from the
+/// note's own level for a level step, a value for anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacroEdit {
+    pub patch: PatchId,
+    pub step: usize,
+    pub value: i16,
+}
+
+/// [`apply`], and the macros edited too.
+///
+/// A macro step is edited where it is made: on every note that carries the
+/// macro, the write that made the step has that one field replaced. The patch's
+/// own edit, if it has one, is then applied to the result, so "level four
+/// quieter" and "the third step two deeper" add up. The step's timing and the
+/// number of steps are not editable; nor is anything a note does that is not
+/// the macro.
+///
+/// # Errors
+/// As [`apply`], or if a macro edit names a patch with no macro or a step the
+/// macro does not have.
+pub fn apply_with_macros(
+    file: &VgmFile,
+    set: &PatchSet,
+    edits: &[(PatchId, OplPatch)],
+    macro_edits: &[MacroEdit],
+) -> Result<(VgmFile, RewriteReport)> {
     let (Some(opl), Some(stream)) = (file.opl(), file.stream()) else {
         return Err(Error::file(
             "Instruments can only be edited in an OPL2 or OPL3 song.".to_owned(),
@@ -153,14 +185,64 @@ pub fn apply(
         let replacement = replacement.canonical();
         by_patch[id] = (replacement != entry.patch).then_some((entry.patch, replacement));
     }
+    // Each edited macro step, as the value to write at the row that makes it.
+    let mut step_values: HashMap<(usize, PatchField), u8> = HashMap::new();
+    let mut step_clamps = 0;
+    if !macro_edits.is_empty() {
+        let motion = macros::analyse(set);
+        for edit in macro_edits {
+            let step = motion
+                .patches
+                .get(edit.patch)
+                .and_then(|moves| moves.patch_macro.as_ref())
+                .and_then(|found| found.steps.get(edit.step))
+                .ok_or_else(|| {
+                    Error::file(format!(
+                        "Instrument {} has no macro step {}.",
+                        edit.patch + 1,
+                        edit.step + 1
+                    ))
+                })?;
+            if step.value == edit.value {
+                continue;
+            }
+            let edited = MacroStep {
+                value: edit.value,
+                ..*step
+            };
+            for at in macros::carriers_of(set, &motion, edit.patch) {
+                let note = &set.notes[at];
+                // Where a note wrote the field twice in one tick, the last
+                // write is the one that stood.
+                let made_by = note.automation.iter().rev().find(|event| {
+                    event.field == step.field
+                        && macros::tick_of(u64::from(event.offset_samples), motion.tick_samples)
+                            == step.tick
+                });
+                let Some(event) = made_by else { continue };
+                let value = edited.value_for(note.op_levels);
+                // A level step is placed from the note's own level, and a quiet
+                // note may not have the room the edit asks for.
+                let base = match step.field {
+                    PatchField::Op { op, .. } if edited.is_relative() => {
+                        i16::from(note.op_levels[usize::from(op)])
+                    }
+                    _ => 0,
+                };
+                step_clamps += usize::from(base + edit.value != i16::from(value));
+                step_values.insert((event.index, step.field), value);
+            }
+        }
+    }
     // Nothing to do is done by doing nothing: the file comes back as it was,
     // header and all, rather than through a rebuild that would repatch a header
     // field the stream disagrees with.
-    if by_patch.iter().all(Option::is_none) {
+    if by_patch.iter().all(Option::is_none) && step_values.is_empty() {
         return Ok((file.clone(), RewriteReport::default()));
     }
 
-    let mut rewriter = Rewriter::new(&opl, stream, set, by_patch);
+    let mut rewriter = Rewriter::new(&opl, stream, set, by_patch, step_values);
+    rewriter.report.clamped += step_clamps;
     let orig_loop = file.loop_index();
     let orig_loop_end = file.loop_end_index();
     let mut loop_at = None;
@@ -328,6 +410,9 @@ struct Rewriter<'a> {
     /// How a write made between notes is known to be dead -- written again
     /// before the note it would have belonged to.
     next_write: Vec<usize>,
+    /// Edited macro steps: the value a field takes at the row that makes the
+    /// step, in place of the one the stream has there.
+    step_values: HashMap<(usize, PatchField), u8>,
     /// The state the original stream has reached.
     original: Shadow,
     /// The state the stream being written has reached.
@@ -342,6 +427,7 @@ impl<'a> Rewriter<'a> {
         stream: &'a VgmStream,
         set: &'a PatchSet,
         edits: Vec<Option<Edit>>,
+        step_values: HashMap<(usize, PatchField), u8>,
     ) -> Self {
         let mut slot_notes = vec![Vec::new(); 2 * 0x20];
         let mut feedback_notes = vec![Vec::new(); CHANNEL_COUNT];
@@ -394,6 +480,7 @@ impl<'a> Rewriter<'a> {
             slot_notes,
             feedback_notes,
             next_write,
+            step_values,
             original: Shadow::new(opl_type),
             rewritten: Shadow::new(opl_type),
             out: Vec::with_capacity(stream.raw().len()),
@@ -459,15 +546,18 @@ impl<'a> Rewriter<'a> {
                             continue;
                         }
                         let original = self.original.op_field(bank, slot, field);
-                        let target = self.target(
-                            note,
-                            PatchField::Op {
-                                op: held.position,
-                                field,
-                            },
-                            original,
-                            true,
-                        );
+                        let patch_field = PatchField::Op {
+                            op: held.position,
+                            field,
+                        };
+                        // An edited macro step replaces what the song wrote
+                        // here; the patch's own edit then applies to that.
+                        let written = self
+                            .step_values
+                            .get(&(index, patch_field))
+                            .copied()
+                            .unwrap_or(original);
+                        let target = self.target(note, patch_field, written, true);
                         if target != original {
                             new = with_field(new, field.mask(), target);
                         }
@@ -482,7 +572,12 @@ impl<'a> Rewriter<'a> {
                     let note = &self.set.notes[held.note];
                     for (field, mask) in feedback_fields(held.position) {
                         let original = (value & mask) >> mask.trailing_zeros();
-                        let target = self.target(note, field, original, true);
+                        let written = self
+                            .step_values
+                            .get(&(index, field))
+                            .copied()
+                            .unwrap_or(original);
+                        let target = self.target(note, field, written, true);
                         if target != original {
                             new = with_field(new, mask, target);
                         }
@@ -667,7 +762,7 @@ mod tests {
     use crate::opl_patch::patch::PatchKind;
     use crate::opl_patch::slots::DrumKind;
     use crate::opl_patch::test_song::{
-        BASS_CAR, BASS_MOD, PIANO_CAR, PIANO_MOD, Song, bytes, extract, op,
+        BASS_CAR, BASS_MOD, PIANO_CAR, PIANO_MOD, Song, TICK, bytes, enveloped_note, extract, op,
     };
 
     /// `patch` with one field set.
@@ -1084,6 +1179,187 @@ mod tests {
             rewritten.stream().unwrap().raw_command(0),
             file.stream().unwrap().raw_command(0)
         );
+    }
+
+    /// Four notes of one instrument at three velocities, each stepping its
+    /// carrier's level down by two on each of its first three ticks.
+    fn enveloped_song() -> Song {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08);
+        for level in [0, 8, 20, 0] {
+            enveloped_note(&mut song, level, 2, 6);
+        }
+        song
+    }
+
+    fn macro_of(set: &PatchSet, patch: PatchId) -> Vec<i16> {
+        macros::analyse(set).patches[patch]
+            .patch_macro
+            .as_ref()
+            .map(|found| found.steps.iter().map(|step| step.value).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_edited_macro_step_is_rewritten_on_every_note_that_carries_it() {
+        let file = enveloped_song().file();
+        let set = extract(&file);
+        assert_eq!(macro_of(&set, 0), [2, 4, 6]);
+
+        // The third step: ten quieter than the note, not six.
+        let deeper = MacroEdit {
+            patch: 0,
+            step: 2,
+            value: 10,
+        };
+        let (rewritten, report) = apply_with_macros(&file, &set, &[], &[deeper]).unwrap();
+        assert_eq!(report.rewritten, 4, "one write on each of the four notes");
+        assert_eq!(report.injected, 0);
+        assert_eq!(report.clamped, 0);
+
+        let reread = extract(&rewritten);
+        assert_eq!(note_shape(&reread), note_shape(&set));
+        assert_eq!(reread.patches[0].patch, set.patches[0].patch);
+        assert_eq!(macro_of(&reread, 0), [2, 4, 10]);
+        // At each note's own velocity.
+        let last_levels: Vec<u8> = reread
+            .notes
+            .iter()
+            .map(|note| note.automation.last().unwrap().value)
+            .collect();
+        assert_eq!(last_levels, [10, 18, 30, 10]);
+
+        // Editing it back is the song as it was.
+        let shallower = MacroEdit { value: 6, ..deeper };
+        let (restored, _) = apply_with_macros(&rewritten, &reread, &[], &[shallower]).unwrap();
+        assert_eq!(bytes(&restored), bytes(&file));
+
+        // And an edit that changes nothing is not an edit.
+        let same = MacroEdit { value: 6, ..deeper };
+        let (untouched, report) = apply_with_macros(&file, &set, &[], &[same]).unwrap();
+        assert_eq!(report, RewriteReport::default());
+        assert_eq!(bytes(&untouched), bytes(&file));
+    }
+
+    #[test]
+    fn a_note_that_does_not_carry_the_macro_is_left_alone() {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08);
+        for _ in 0..9 {
+            enveloped_note(&mut song, 0, 2, 6);
+        }
+        // The tenth goes its own way.
+        enveloped_note(&mut song, 0, 5, 6);
+        let file = song.file();
+        let set = extract(&file);
+        let edit = MacroEdit {
+            patch: 0,
+            step: 0,
+            value: 3,
+        };
+        let (rewritten, report) = apply_with_macros(&file, &set, &[], &[edit]).unwrap();
+        assert_eq!(report.rewritten, 9);
+        let reread = extract(&rewritten);
+        assert_eq!(macro_of(&reread, 0), [3, 4, 6]);
+        assert_eq!(reread.notes[9].automation, set.notes[9].automation);
+    }
+
+    /// The patch is made five quieter and its macro's last step deeper, at
+    /// once: the step is placed from the note's level, then moved with it.
+    #[test]
+    fn a_macro_edit_and_a_patch_edit_add_up() {
+        let file = enveloped_song().file();
+        let set = extract(&file);
+        let level = op(1, OpField::Level);
+        let quieter = edited(set.patches[0].patch, level, 5);
+        let deeper = MacroEdit {
+            patch: 0,
+            step: 2,
+            value: 10,
+        };
+        let (rewritten, _) = apply_with_macros(&file, &set, &[(0, quieter)], &[deeper]).unwrap();
+        let reread = extract(&rewritten);
+        assert_eq!(reread.patches[0].patch, quieter);
+        let levels: Vec<u8> = reread.notes.iter().map(|note| note.level).collect();
+        assert_eq!(levels, [5, 13, 25, 5]);
+        // Still the same shape against each note's own (now quieter) level.
+        assert_eq!(macro_of(&reread, 0), [2, 4, 10]);
+    }
+
+    #[test]
+    fn a_macro_step_that_is_not_a_level_takes_the_value_given() {
+        let mut carrier = PIANO_CAR;
+        carrier[4] = 0x01;
+        let mut song = Song::new(OplType::Opl2);
+        song.low(0x01, 0x20).load(0, PIANO_MOD, carrier, 0x08);
+        for _ in 0..3 {
+            song.low(0xE3, 0x01)
+                .key_on(0)
+                .wait(TICK)
+                .low(0xE3, 0x03)
+                .wait(TICK * 6)
+                .key_off(0)
+                .wait(TICK);
+        }
+        let file = song.file();
+        let set = extract(&file);
+        assert_eq!(macro_of(&set, 0), [3]);
+        let edit = MacroEdit {
+            patch: 0,
+            step: 0,
+            value: 2,
+        };
+        let (rewritten, report) = apply_with_macros(&file, &set, &[], &[edit]).unwrap();
+        assert_eq!(report.rewritten, 3);
+        let reread = extract(&rewritten);
+        assert_eq!(macro_of(&reread, 0), [2]);
+        // The instrument itself still starts on the waveform it did.
+        assert_eq!(reread.patches[0].patch, set.patches[0].patch);
+    }
+
+    #[test]
+    fn a_macro_step_a_quiet_note_has_no_room_for_is_held_at_the_end() {
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08);
+        for level in [0, 0, 50] {
+            enveloped_note(&mut song, level, 2, 6);
+        }
+        let file = song.file();
+        let set = extract(&file);
+        let edit = MacroEdit {
+            patch: 0,
+            step: 2,
+            value: 20,
+        };
+        let (rewritten, report) = apply_with_macros(&file, &set, &[], &[edit]).unwrap();
+        assert_eq!(report.clamped, 1, "50 + 20 is past the quietest level");
+        let reread = extract(&rewritten);
+        assert_eq!(reread.notes[2].automation.last().unwrap().value, 63);
+        assert_eq!(reread.notes[0].automation.last().unwrap().value, 20);
+    }
+
+    #[test]
+    fn a_macro_edit_for_a_step_that_does_not_exist_is_refused() {
+        let file = enveloped_song().file();
+        let set = extract(&file);
+        let beyond = MacroEdit {
+            patch: 0,
+            step: 3,
+            value: 1,
+        };
+        assert!(apply_with_macros(&file, &set, &[], &[beyond]).is_err());
+
+        // Nor does an instrument with no macro have steps to edit.
+        let mut song = Song::new(OplType::Opl2);
+        song.load(0, PIANO_MOD, PIANO_CAR, 0x08).note(0, 1000);
+        let file = song.file();
+        let set = extract(&file);
+        let none = MacroEdit {
+            patch: 0,
+            step: 0,
+            value: 1,
+        };
+        assert!(apply_with_macros(&file, &set, &[], &[none]).is_err());
     }
 
     #[test]

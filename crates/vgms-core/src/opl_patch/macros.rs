@@ -166,7 +166,10 @@ impl MotionSet {
     }
 }
 
-fn tick_of(offset_samples: u64, tick: u32) -> u32 {
+/// The tick an offset into a note falls on: the nearest, since a capture's
+/// timing wanders a little either side of the driver's.
+#[must_use]
+pub fn tick_of(offset_samples: u64, tick: u32) -> u32 {
     let tick = u64::from(tick.max(1));
     u32::try_from((offset_samples + tick / 2) / tick).unwrap_or(u32::MAX)
 }
@@ -450,21 +453,8 @@ pub fn carriers_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opl_patch::test_song::{PIANO_CAR, PIANO_MOD, Song, op};
+    use crate::opl_patch::test_song::{PIANO_CAR, PIANO_MOD, Song, TICK, enveloped_note, op};
     use crate::song::OplType;
-
-    /// One 60 Hz tick.
-    const TICK: u16 = 735;
-
-    /// A note with a software envelope: the carrier's level stepped down by
-    /// `depth` on each of the first three ticks, then held for `hold` ticks.
-    fn enveloped_note(song: &mut Song, level: u8, depth: u8, hold: u16) {
-        song.low(0x43, level).key_on(0);
-        for step in 1..=3 {
-            song.wait(TICK).low(0x43, level + step * depth);
-        }
-        song.wait(TICK * hold).key_off(0).wait(TICK * 4);
-    }
 
     fn level_step(tick: u32, value: i16) -> MacroStep {
         MacroStep {
