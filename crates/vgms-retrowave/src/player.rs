@@ -862,6 +862,58 @@ mod tests {
         );
     }
 
+    /// A note keyed by hand reaches the board while the pump is playing. While
+    /// it is paused the write is dropped, not kept: the pump drains its queue
+    /// even then, and a real chip would sound a note meant for nothing -- or
+    /// sound it, stale, on the next play.
+    #[test]
+    fn a_live_write_reaches_the_chip_only_while_playing() {
+        use vgms_core::vgm::stream::ChipTarget;
+
+        let key_on = (crate::Bank::Zero, 0xB0, 0x31);
+        let live = || {
+            vec![LiveWrite {
+                target: ChipTarget {
+                    kind: ChipKind::Ymf262,
+                    instance: 0,
+                    port: 0,
+                },
+                addr: 0xB0,
+                data: 0x31,
+            }]
+        };
+        // The song a keyboard plays into: OPL3 mode on, and nothing else.
+        let bed = vgms_core::opl_patch::live::keyboard_bed_vgm("keyboard.vgm").expect("a bed");
+        let (tx, rx) = channel();
+        let mut audio = audio(device_with(tx), (Arc::new(bed), None));
+        let _ = drain_burst(&rx, Duration::from_millis(30));
+
+        audio.write_live(live());
+        let (bytes, _) = drain_burst(&rx, Duration::from_millis(50));
+        let writes = crate::protocol::decode_writes(&bytes);
+        assert!(
+            !writes.contains(&key_on),
+            "a paused pump must not key the chip, got {writes:02X?}"
+        );
+
+        audio.play();
+        let (bytes, _) = drain_burst(&rx, Duration::from_millis(40));
+        let writes = crate::protocol::decode_writes(&bytes);
+        assert!(
+            !writes.contains(&key_on),
+            "nor owe it the note once it plays, got {writes:02X?}"
+        );
+
+        audio.write_live(live());
+        let (bytes, _) = drain_burst(&rx, Duration::from_millis(60));
+        let writes = crate::protocol::decode_writes(&bytes);
+        assert!(
+            writes.contains(&key_on),
+            "a playing pump should key it, got {writes:02X?}"
+        );
+        drop(audio);
+    }
+
     /// A native OPL VGM (the `None` arm) plays its own command stream to the
     /// chip, exactly as a projected DRO does.
     #[test]

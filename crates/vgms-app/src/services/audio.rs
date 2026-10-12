@@ -50,11 +50,6 @@ pub struct NativeAudioService {
     loop_config: Option<LoopConfig>,
     /// The seek to apply on the next play, when one arrived while paused.
     pending_seek: Option<PendingSeek>,
-    /// Every live write this service was handed, sent on or not. Tests only:
-    /// unlike the controls above a note is not kept, so without this there
-    /// would be nothing to read back with no audio device to send it to.
-    #[cfg(test)]
-    live_writes: Vec<LiveWrite>,
 }
 
 impl Default for NativeAudioService {
@@ -70,8 +65,6 @@ impl Default for NativeAudioService {
             boost: 1.0,
             loop_config: None,
             pending_seek: None,
-            #[cfg(test)]
-            live_writes: Vec::new(),
         }
     }
 }
@@ -106,12 +99,6 @@ impl NativeAudioService {
     #[cfg(test)]
     pub(super) const fn last_chip_trims(&self) -> &ChipTrims {
         &self.chip_trims
-    }
-
-    /// Every live write this service was handed, as above.
-    #[cfg(test)]
-    pub(super) fn last_live_writes(&self) -> &[LiveWrite] {
-        &self.live_writes
     }
 }
 
@@ -269,15 +256,13 @@ impl AudioService for NativeAudioService {
     /// the callback, which a paused stream does not run, and a note is not a
     /// setting to restate on the next play.
     fn write_live(&mut self, writes: &[LiveWrite]) {
+        #[cfg(test)]
+        live_write_log::record(writes);
         if self.stream_live() {
             self.audio
                 .as_mut()
                 .expect("stream_live checked")
-                .write_live(writes.to_vec());
-        }
-        #[cfg(test)]
-        {
-            self.live_writes.extend_from_slice(writes);
+                .write_live(writes);
         }
     }
 
@@ -319,5 +304,33 @@ impl AudioService for NativeAudioService {
         // A device fault (unplugged mid-song) surfaces on cpal's error callback,
         // away from any call the app made, so this is where it reaches the UI.
         self.audio.as_mut().and_then(NativeAudio::take_error)
+    }
+}
+
+/// What [`NativeAudioService::write_live`] was handed on this thread, for the
+/// test that the switching wrapper forwards it.
+///
+/// The other controls can be read back off the service, which keeps them for
+/// the next play. A note is not kept -- with no stream it is simply dropped --
+/// so there is nothing on the service to read. A log beside it, rather than a
+/// field in it that only test builds would have: the service is the same
+/// struct whoever builds it.
+#[cfg(test)]
+pub(super) mod live_write_log {
+    use std::cell::RefCell;
+
+    use vgms_synth::LiveWrite;
+
+    thread_local! {
+        static LOG: RefCell<Vec<LiveWrite>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(writes: &[LiveWrite]) {
+        LOG.with(|log| log.borrow_mut().extend_from_slice(writes));
+    }
+
+    /// Everything recorded on this thread since the last call.
+    pub(in crate::services) fn take() -> Vec<LiveWrite> {
+        LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
     }
 }

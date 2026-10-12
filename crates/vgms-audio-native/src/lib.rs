@@ -69,10 +69,28 @@ enum Command {
     SetBoost(f32),
     SetLoop(Option<LoopConfig>),
     Rewind,
-    /// Register writes to make now, in order: a note keyed by hand. One
-    /// command per burst rather than one per write, so a chord's worth of
-    /// operator loads cannot fill the queue between two callbacks.
-    WriteLive(Vec<LiveWrite>),
+}
+
+/// How many live register writes can wait for the next callback. A chord of
+/// four-operator notes on a chip just set up for them is about a hundred and
+/// fifty; a callback comes every few milliseconds.
+const LIVE_WRITE_SLOTS: usize = 1024;
+
+/// The UI thread's end of the two queues into the audio callback.
+struct Controls {
+    commands: rtrb::Producer<Command>,
+    /// Register writes to make now -- notes keyed by hand. On a queue of their
+    /// own rather than a [`Command`] carrying a `Vec`: they come dozens of
+    /// times a second, and a `Vec` popped in the callback is freed there, on
+    /// the one thread that must not wait for the allocator. A [`LiveWrite`]
+    /// is `Copy`, so nothing here is.
+    live: rtrb::Producer<LiveWrite>,
+}
+
+/// The callback's end.
+struct Inbox {
+    commands: rtrb::Consumer<Command>,
+    live: rtrb::Consumer<LiveWrite>,
 }
 
 /// Playback state the audio callback publishes for the UI thread to poll.
@@ -117,7 +135,7 @@ struct SharedState {
 pub struct NativeAudio {
     // The stream must outlive the callback; dropping it ends playback.
     stream: cpal::Stream,
-    commands: rtrb::Producer<Command>,
+    controls: Controls,
     shared: Arc<SharedState>,
     sample_rate: u32,
 }
@@ -146,7 +164,7 @@ impl NativeAudio {
         // changes only the callback size / latency, never the rendered audio.
         let sample_format = default_config.sample_format();
         let buffer_size = resolve_buffer_size(&device, sample_rate, config.buffer_size);
-        let (stream, commands, shared) = match Self::build(
+        let (stream, controls, shared) = match Self::build(
             &device,
             sample_format,
             sample_rate,
@@ -171,13 +189,13 @@ impl NativeAudio {
 
         Ok(Self {
             stream,
-            commands,
+            controls,
             shared,
             sample_rate,
         })
     }
 
-    /// Builds the output stream, its command producer, and shared state for a
+    /// Builds the output stream, its control queues, and shared state for a
     /// given negotiated rate and buffer size.
     fn build(
         device: &cpal::Device,
@@ -186,7 +204,7 @@ impl NativeAudio {
         source: &AudioSource,
         config: &AudioConfig,
         buffer_size: cpal::BufferSize,
-    ) -> Result<(cpal::Stream, rtrb::Producer<Command>, Arc<SharedState>), AudioError> {
+    ) -> Result<(cpal::Stream, Controls, Arc<SharedState>), AudioError> {
         // The user's core choice, honoured as made -- a below-realtime pick
         // (the LLE die sims) included. Its picker label says "below realtime";
         // a CPU that cannot keep up underruns audibly, and one that can hears
@@ -227,6 +245,13 @@ impl NativeAudio {
         // derived from the *actual* negotiated rate, not the configured one.
         let limiter = BoostLimiter::new(sample_rate, config.boost);
         let (commands, consumer) = rtrb::RingBuffer::<Command>::new(64);
+        let (live, live_consumer) = rtrb::RingBuffer::<LiveWrite>::new(LIVE_WRITE_SLOTS);
+        let controls = Controls { commands, live };
+        // Moved into whichever stream is built below; only one arm runs.
+        let inbox = Inbox {
+            commands: consumer,
+            live: live_consumer,
+        };
         let shared = Arc::new(SharedState::default());
         // Pre-size the callback scratch so the real-time path never allocates: a
         // fixed buffer's frame count, else a generous cap for the host default.
@@ -245,7 +270,7 @@ impl NativeAudio {
                 device,
                 &stream_config,
                 engine,
-                consumer,
+                inbox,
                 Arc::clone(&shared),
                 limiter,
                 scratch_frames,
@@ -255,7 +280,7 @@ impl NativeAudio {
                 device,
                 &stream_config,
                 engine,
-                consumer,
+                inbox,
                 Arc::clone(&shared),
                 limiter,
                 scratch_frames,
@@ -263,7 +288,7 @@ impl NativeAudio {
             )?,
             other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
         };
-        Ok((stream, commands, shared))
+        Ok((stream, controls, shared))
     }
 
     /// Starts (or resumes) playback.
@@ -344,9 +369,21 @@ impl NativeAudio {
     ///
     /// They land at the top of the next callback -- a buffer's latency, which
     /// is what a key press has anyway. See [`VgmEngine::write_live`].
-    pub fn write_live(&mut self, writes: Vec<LiveWrite>) {
-        if !writes.is_empty() {
-            self.send(Command::WriteLive(writes));
+    ///
+    /// All of them or none: half a patch loaded under a key-on is worse than a
+    /// note that does not sound, so a burst the queue has no room for is
+    /// dropped whole. That takes a thousand writes waiting on one callback.
+    pub fn write_live(&mut self, writes: &[LiveWrite]) {
+        if self.controls.live.slots() < writes.len() {
+            log::warn!(
+                "the live-write queue is full; dropping {} register write(s)",
+                writes.len()
+            );
+            return;
+        }
+        for &write in writes {
+            // Room was checked above, and this is the queue's only producer.
+            let _ = self.controls.live.push(write);
         }
     }
 
@@ -407,7 +444,7 @@ impl NativeAudio {
     }
 
     fn send(&mut self, command: Command) {
-        if self.commands.push(command).is_err() {
+        if self.controls.commands.push(command).is_err() {
             log::warn!("audio command queue is full; dropping a control command");
         }
     }
@@ -496,12 +533,10 @@ impl Engine {
         self.inner.set_loop(config);
     }
 
-    fn write_live(&mut self, writes: &[LiveWrite]) {
+    fn write_live(&mut self, write: LiveWrite) {
         // On both arms: a live write names its chip itself, so there is no
         // vocabulary to translate and none to gate against.
-        for &write in writes {
-            self.inner.write_live(write);
-        }
+        self.inner.write_live(write);
     }
 
     fn position(&self) -> Position {
@@ -522,7 +557,7 @@ fn build_stream<T, F>(
     device: &cpal::Device,
     config: &StreamConfig,
     mut engine: Engine,
-    mut commands: rtrb::Consumer<Command>,
+    mut inbox: Inbox,
     shared: Arc<SharedState>,
     mut limiter: BoostLimiter,
     scratch_frames: usize,
@@ -539,7 +574,7 @@ where
     device.build_output_stream(
         *config,
         move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-            while let Ok(command) = commands.pop() {
+            while let Ok(command) = inbox.commands.pop() {
                 match command {
                     Command::SeekMs(ms) => engine.seek_to_ms(ms),
                     Command::SeekPos(pos) => engine.seek_to_pos(pos),
@@ -551,8 +586,12 @@ where
                     Command::SetBoost(boost) => limiter.set_boost(boost),
                     Command::SetLoop(config) => engine.set_loop(config),
                     Command::Rewind => engine.rewind(),
-                    Command::WriteLive(writes) => engine.write_live(&writes),
                 }
+            }
+            // After the commands: a session's first notes follow the play that
+            // set its mixer up, and are keyed into the chip as that left it.
+            while let Ok(write) = inbox.live.pop() {
+                engine.write_live(write);
             }
 
             let frames = out.len() / 2;
@@ -847,7 +886,8 @@ mod tests {
             addr: 0,
             data,
         };
-        engine.write_live(&[write(0x8E), write(0x0F)]);
+        engine.write_live(write(0x8E));
+        engine.write_live(write(0x0F));
         assert_eq!(
             *writes.lock().expect("not poisoned"),
             [(0, 0, 0x9F), (0, 0, 0x8E), (0, 0, 0x0F)],

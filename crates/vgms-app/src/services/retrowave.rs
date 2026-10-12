@@ -540,9 +540,12 @@ mod tests {
             addr: 0xB0,
             data: 0x31,
         };
+        // A note is not kept as the controls are, so it is read off the log
+        // the backend keeps for this test rather than off the backend.
+        crate::services::audio::live_write_log::take();
         service.write_live(&[note]);
         assert_eq!(
-            service.native.last_live_writes(),
+            crate::services::audio::live_write_log::take(),
             [note],
             "and a note keyed by hand"
         );

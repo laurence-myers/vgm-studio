@@ -117,9 +117,111 @@ console.log(`OPL engine peak: ${oplPeak.toFixed(4)}`);
 const snPeak = loadAndPeak('tone.vgm', sn76489Vgm(), { quanta: 188 });
 console.log(`generic engine (SN76489) peak: ${snPeak.toFixed(4)}`);
 
-if (oplPeak > 0.01 && snPeak > 0.01) {
+if (!(oplPeak > 0.01 && snPeak > 0.01)) {
+  console.log('WORKLET SMOKE FAIL: an engine arm produced silence');
+  process.exit(1);
+}
+
+// -- 3. the processor itself: a note keyed by hand ------------------------------
+// Everything above drives the module's exports directly. This drives
+// `worklet-processor.js` -- the script the browser runs -- with the two globals
+// an AudioWorkletGlobalScope gives it stubbed, so its own message handling is
+// exercised: the Instruments keyboard's `writeLive` has no other test this side
+// of a browser. A silent song is loaded, a note is keyed into it through the
+// port, and it must sound, and stop.
+
+// A silent YMF262 VGM, as the keyboard's bed is: OPL3 mode on, then ten seconds
+// of nothing.
+function bedVgm() {
+  const waits = [];
+  for (let left = 441_000; left > 0; left -= 65_535) {
+    const chunk = Math.min(left, 65_535);
+    waits.push(0x61, chunk & 0xff, chunk >> 8);
+  }
+  const body = [0x5f, 0x05, 0x01, ...waits, 0x66];
+  const out = new Uint8Array(0x80 + body.length);
+  const dv = new DataView(out.buffer);
+  out.set(new TextEncoder().encode('Vgm '), 0);
+  dv.setUint32(0x08, 0x151, true); // version
+  dv.setUint32(0x34, 0x80 - 0x34, true); // data offset (relative)
+  dv.setUint32(0x5c, 14_318_180, true); // YMF262 clock
+  dv.setUint32(0x18, 441_000, true); // total samples
+  out.set(body, 0x80);
+  dv.setUint32(0x04, out.length - 4, true); // EOF offset
+  return out;
+}
+
+let Processor;
+globalThis.AudioWorkletProcessor = class {
+  constructor() {
+    this.port = { postMessage() {}, onmessage: null };
+  }
+};
+globalThis.registerProcessor = (_name, processorClass) => {
+  Processor = processorClass;
+};
+await import(new URL('../../web/worklet-processor.js', import.meta.url));
+
+const processor = new Processor({
+  processorOptions: {
+    wasmBytes: moduleBytes,
+    songName: 'keyboard.vgm',
+    songBytes: bedVgm(),
+    sampleRate: 48000,
+    resampleMode: 0,
+    coreChoices: [],
+  },
+});
+const send = (data) => processor.port.onmessage({ data });
+// The loudest sample over `quanta` render quanta, as the browser would pull them.
+function processorPeak(quanta) {
+  let peak = 0;
+  for (let q = 0; q < quanta; q++) {
+    const left = new Float32Array(128);
+    const right = new Float32Array(128);
+    processor.process([], [[left, right]]);
+    for (let i = 0; i < 128; i++) {
+      peak = Math.max(peak, Math.abs(left[i]), Math.abs(right[i]));
+    }
+  }
+  return peak;
+}
+
+// A sustained two-operator voice on the first channel, keyed at concert A: u16
+// triples of port, register, value -- what the web audio service posts.
+const keyOn = new Uint16Array([
+  0, 0x20, 0x21, 0, 0x23, 0x21, // sustain, multiplier 1
+  0, 0x40, 0x10, 0, 0x43, 0x00, // levels
+  0, 0x60, 0xf0, 0, 0x63, 0xf0, // attack 15
+  0, 0x80, 0x77, 0, 0x83, 0x7f, // carrier release 15
+  0, 0xc0, 0x38, // both outputs, feedback 4
+  0, 0xa0, 0x44, 0, 0xb0, 0x32, // F-number 580, block 4, key on
+]);
+const keyOff = new Uint16Array([0, 0xb0, 0x12]);
+const note = (writes) => send({ cmd: 'writeLive', slug: 'ymf262', instance: 0, writes });
+
+// Keyed while paused, a note is dropped rather than owed: it must not sound
+// when playback starts.
+note(keyOn);
+send({ cmd: 'play' });
+const bedPeak = processorPeak(100);
+console.log(`processor, bed alone: ${bedPeak.toFixed(4)}`);
+
+note(keyOn);
+const heldPeak = processorPeak(100);
+console.log(`processor, note keyed live: ${heldPeak.toFixed(4)}`);
+
+note(keyOff);
+processorPeak(200);
+const releasedPeak = processorPeak(50);
+console.log(`processor, note let go: ${releasedPeak.toFixed(4)}`);
+
+if (bedPeak < 0.0001 && heldPeak > 0.01 && releasedPeak < 0.001) {
   console.log('WORKLET SMOKE PASS');
 } else {
-  console.log('WORKLET SMOKE FAIL: an engine arm produced silence');
+  console.log(
+    'WORKLET SMOKE FAIL: a note keyed through the processor must be silent ' +
+      'while paused, sound while held, and stop when let go',
+  );
   process.exit(1);
 }
