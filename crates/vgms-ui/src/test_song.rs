@@ -338,6 +338,43 @@ pub(crate) fn instruments_vgm() -> VgmFile {
     vgms_core::vgm::file::read("instruments.vgm", &instruments_vgm_bytes()).unwrap()
 }
 
+/// A YMF262 song that never switches OPL3 mode on: one two-operator
+/// instrument, one note. The chip is an OPL3 and plays as an OPL2 -- four
+/// waveforms, not eight -- which is what a driver written for the older chip
+/// leaves it doing.
+pub(crate) fn compat_opl3_vgm() -> VgmFile {
+    let mut stream = Vec::new();
+    for (reg, value) in [
+        (0x20, 0x21),
+        (0x40, 0x1A),
+        (0x60, 0xF2),
+        (0x80, 0x53),
+        (0xE0, 0x00),
+        (0x23, 0x01),
+        (0x43, 0x04),
+        (0x63, 0xF3),
+        (0x83, 0x74),
+        (0xE3, 0x00),
+        (0xC0, 0x38),
+        (0xA0, 0x98),
+        (0xB0, 0x31),
+    ] {
+        stream.extend_from_slice(&[0x5E, reg, value]);
+    }
+    stream.extend_from_slice(&[0x61, 0x22, 0x56]);
+    stream.extend_from_slice(&[0x5E, 0xB0, 0x11]);
+    stream.extend_from_slice(&[0x61, 0x11, 0x2B]);
+
+    let mut bytes = synthesise_header();
+    // The YMF262 clock field (spec offset 0x5C), in place of the YM3812's.
+    bytes[0x5C..0x60].copy_from_slice(&14_318_180u32.to_le_bytes());
+    bytes.extend_from_slice(&stream);
+    bytes.push(0x66); // end marker
+    let eof = (bytes.len() - 0x04) as u32;
+    bytes[0x04..0x08].copy_from_slice(&eof.to_le_bytes());
+    vgms_core::vgm::file::read("compat.vgm", &bytes).expect("a walkable OPL3 VGM")
+}
+
 /// An OPL2 song whose one instrument *moves*: nine notes at three velocities
 /// that each drop the carrier's level over the first two ticks and flip its
 /// waveform on the second (a macro), then wobble the pitch (a software

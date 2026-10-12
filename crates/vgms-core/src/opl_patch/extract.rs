@@ -196,6 +196,13 @@ pub struct PatchEntry {
     /// YMF262 outside OPL3 mode keeps two bits of it, a YM3812 with waveform
     /// select disabled plays a sine whatever was written.
     pub masked_waveform: bool,
+    /// The highest waveform every note of the patch could be given: 7 if the
+    /// chip was a YMF262 in OPL3 mode at each of them, else 3. It is the mode
+    /// that decides and not the chip -- a YMF262 that was never put in OPL3
+    /// mode keeps two bits of a waveform, as a YM3812 does -- so this is what
+    /// an edit to the patch's waveform has to keep within to be played as
+    /// asked. Also the mask the chip puts on one it is asked for.
+    pub waveform_max: u8,
     /// The stereo bits of the reference note's `0xC0` (`0x10` left, `0x20`
     /// right). Recorded, but not part of the patch.
     pub pan: u8,
@@ -442,6 +449,8 @@ struct Snapshot {
     patch: OplPatch,
     assumed_defaults: bool,
     masked_waveform: bool,
+    /// The highest waveform the chip holds in the mode the note found it in.
+    waveform_max: u8,
     pan: u8,
     depth: u8,
     pitch: Pitch,
@@ -458,6 +467,8 @@ struct Draft {
     depth: u8,
     assumed_defaults: bool,
     masked_waveform: bool,
+    /// The least of its notes' [`Snapshot::waveform_max`].
+    waveform_max: u8,
 }
 
 struct Walker {
@@ -1057,6 +1068,7 @@ impl Walker {
             patch: patch.canonical(),
             assumed_defaults,
             masked_waveform,
+            waveform_max: if self.new_mode() { 7 } else { 3 },
             pan,
             depth: self.reg(self.rhythm_bank(bank), PERCUSSION_REGISTER) & 0xC0,
             pitch,
@@ -1078,12 +1090,14 @@ impl Walker {
                 depth: snapshot.depth,
                 assumed_defaults: false,
                 masked_waveform: false,
+                waveform_max: snapshot.waveform_max,
             });
             self.drafts.len() - 1
         });
         let draft = &mut self.drafts[id];
         draft.assumed_defaults |= snapshot.assumed_defaults;
         draft.masked_waveform |= snapshot.masked_waveform;
+        draft.waveform_max = draft.waveform_max.min(snapshot.waveform_max);
         // The loudest note is the reference; the earliest of equals wins.
         if level < draft.best_level {
             draft.patch = snapshot.patch;
@@ -1154,6 +1168,7 @@ impl Walker {
                     mutated_notes: 0,
                     assumed_defaults: draft.assumed_defaults,
                     masked_waveform: draft.masked_waveform,
+                    waveform_max: draft.waveform_max,
                     pan: draft.pan,
                     depth: draft.depth,
                 }
@@ -1803,6 +1818,7 @@ mod tests {
         let set = song.extract(OplType::Opl3);
         assert_eq!(set.patches[0].patch.ops[1].ws, 0x01);
         assert!(set.patches[0].masked_waveform);
+        assert_eq!(set.patches[0].waveform_max, 3, "the mode's, not the chip's");
 
         // In OPL3 mode it keeps all three.
         let mut song = Song::default();
@@ -1813,6 +1829,7 @@ mod tests {
         let set = song.extract(OplType::Opl3);
         assert_eq!(set.patches[0].patch.ops[1].ws, 0x05);
         assert!(!set.patches[0].masked_waveform);
+        assert_eq!(set.patches[0].waveform_max, 7);
 
         // A YM3812 with waveform select disabled plays a sine.
         carrier[4] = 0x02;
@@ -1823,6 +1840,7 @@ mod tests {
         let set = song.extract(OplType::Opl2);
         assert_eq!(set.patches[0].patch.ops[1].ws, 0x00);
         assert!(set.patches[0].masked_waveform);
+        assert_eq!(set.patches[0].waveform_max, 3);
 
         // Enabled, it plays what was asked.
         let mut song = Song::default();
@@ -1833,6 +1851,33 @@ mod tests {
         let set = song.extract(OplType::Opl2);
         assert_eq!(set.patches[0].patch.ops[1].ws, 0x02);
         assert!(!set.patches[0].masked_waveform);
+        assert_eq!(set.patches[0].waveform_max, 3, "a YM3812 has four");
+    }
+
+    /// A patch can be given only the waveforms *every* note of it could play:
+    /// one note keyed outside OPL3 mode holds the whole instrument to four.
+    #[test]
+    fn a_patch_keyed_in_both_modes_has_the_waveforms_of_the_lesser() {
+        let mut song = Song::default();
+        song.load(Bank::Low, 0, PIANO_MOD, PIANO_CAR, 0x08)
+            .key_on(Bank::Low, 0)
+            .wait(500)
+            .key_off(Bank::Low, 0)
+            .wait(100)
+            .high(0x05, 0x01)
+            .key_on(Bank::Low, 0)
+            .wait(500)
+            .key_off(Bank::Low, 0)
+            .wait(100);
+        // A second instrument, keyed only once the chip is in OPL3 mode.
+        song.load(Bank::Low, 1, BASS_MOD, BASS_CAR, 0x06)
+            .key_on(Bank::Low, 1)
+            .wait(500);
+        let set = song.extract(OplType::Opl3);
+        assert_eq!(set.patches.len(), 2);
+        assert_eq!(set.patches[0].note_count, 2);
+        assert_eq!(set.patches[0].waveform_max, 3);
+        assert_eq!(set.patches[1].waveform_max, 7);
     }
 
     #[test]

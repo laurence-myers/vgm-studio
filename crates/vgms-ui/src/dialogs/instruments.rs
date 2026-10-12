@@ -21,7 +21,6 @@
 use std::sync::Arc;
 
 use egui_extras::{Column, TableBuilder};
-use vgms_core::OplType;
 use vgms_core::opl_patch::fui;
 use vgms_core::opl_patch::macros::{self, MotionSet, PatchMotion};
 use vgms_core::opl_patch::rewrite::MacroEdit;
@@ -514,9 +513,10 @@ impl InstrumentsDialog {
             ));
         }
         // An OPLI is an OPL3 instrument; a YM3812 keeps only two bits of its
-        // waveform. Taken now rather than left for the rewrite to mask when the
-        // edit is applied, so that what the selector shows, what the audition
-        // plays and what the song gets are one waveform and not three.
+        // waveform, and so does a YMF262 that is not in OPL3 mode. Taken now
+        // rather than left for the rewrite to mask when the edit is applied, so
+        // that what the selector shows, what the audition plays and what the
+        // song gets are one waveform and not three.
         let limit = self.waveform_max();
         let mut masked = false;
         for op in 0..patch.kind.operator_count() as u8 {
@@ -537,14 +537,15 @@ impl InstrumentsDialog {
         Ok(masked)
     }
 
-    /// The highest waveform the song's chip has: a YM3812 has four, and only a
-    /// YMF262 all eight. Also the mask the chip puts on one it is asked for.
+    /// The highest waveform the selected instrument can be given: what the
+    /// chip, in the mode the song plays the instrument's notes in, has
+    /// ([`PatchEntry::waveform_max`]). Also the mask the chip puts on one it is
+    /// asked for.
     fn waveform_max(&self) -> u8 {
-        if self.set.opl_type == OplType::Opl3 {
-            7
-        } else {
-            3
-        }
+        self.set
+            .patches
+            .get(self.selected)
+            .map_or(3, |entry| entry.waveform_max)
     }
 
     /// Asks the app to rewrite the song with every edit made here.
@@ -1510,6 +1511,7 @@ fn channel_list(mask: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vgms_core::OplType;
     use vgms_core::opl_patch::{DrumKind, ExtractOptions, PatchKind, extract_vgm};
 
     fn fixture_set() -> Arc<PatchSet> {
@@ -1858,6 +1860,40 @@ mod tests {
             .unwrap();
         assert_eq!(dialog.patch(0).unwrap().get(waveform), 5);
         assert!(!masked);
+    }
+
+    /// It is the chip's mode that says how many waveforms there are, not its
+    /// type: a YMF262 that was never put in OPL3 mode keeps two bits of a
+    /// waveform, as a YM3812 does, and that is how applying the edit writes
+    /// it. A limit drawn from the type alone showed 5, auditioned 5 and wrote
+    /// 1.
+    #[test]
+    fn replacing_into_a_ymf262_outside_opl3_mode_keeps_to_its_four_waveforms() {
+        let file = crate::test_song::compat_opl3_vgm();
+        let set = Arc::new(extract_vgm(&file, ExtractOptions::default()).unwrap());
+        assert_eq!(set.opl_type, OplType::Opl3);
+        let mut dialog = InstrumentsDialog::new(Arc::clone(&set), "compat.vgm", false);
+        let waveform = PatchField::Op {
+            op: 1,
+            field: OpField::Waveform,
+        };
+        let mut wide = *dialog.patch(0).unwrap();
+        wide.set(waveform, 5);
+
+        let masked = dialog
+            .replace_selected(&WoplInstrument::from_patch("Wide", &wide))
+            .unwrap();
+        assert!(masked, "the caller is told");
+        let held = dialog.patch(0).unwrap().get(waveform);
+        assert_eq!(held, 1, "5 outside OPL3 mode");
+
+        // And that is what applying it gives the song: nothing left for the
+        // rewrite to mask, and so nothing for it to report.
+        let (rewritten, report) =
+            vgms_core::opl_patch::rewrite::apply(&file, &set, &dialog.edits()).unwrap();
+        assert!(!report.waveform_unavailable);
+        let reread = extract_vgm(&rewritten, ExtractOptions::default()).unwrap();
+        assert_eq!(reread.patches[0].patch.get(waveform), held);
     }
 
     #[test]
