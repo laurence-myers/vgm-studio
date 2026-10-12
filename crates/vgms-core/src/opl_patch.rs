@@ -29,9 +29,11 @@
 //! | [`wopl`] | the libADLMIDI instrument (`.opli`) and bank (`.wopl`) files |
 //! | [`rewrite`] | re-emitting a song with an instrument changed |
 //! | [`macros`] | what every note of an instrument does after its key-on, and software LFOs |
+//! | [`fui`] | a Furnace instrument file, the one export that carries a macro |
 
 pub mod audition;
 pub mod extract;
+pub mod fui;
 pub mod macros;
 pub mod patch;
 pub mod rewrite;

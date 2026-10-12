@@ -404,6 +404,7 @@ fn save_filters(suggested_name: &str) -> &'static [(&'static str, &'static [&'st
         // The Instruments dialog's exports, in libADLMIDI's two formats.
         Some("opli") => &[("OPL3 instrument (*.opli)", &["opli"])],
         Some("wopl") => &[("OPL3 bank (*.wopl)", &["wopl"])],
+        Some("fui") => &[("Furnace instrument (*.fui)", &["fui"])],
         // A song is offered only its own format, so Save As cannot pick an
         // extension the already-serialised bytes don't match.
         Some("dro") => &[("DRO files (*.dro)", &["dro"])],
@@ -660,6 +661,7 @@ mod tests {
         // Nor is an exported instrument or bank.
         assert_eq!(save_filters("Ins 001.opli")[0].1.to_vec(), ["opli"]);
         assert_eq!(save_filters("song.wopl")[0].1.to_vec(), ["wopl"]);
+        assert_eq!(save_filters("Ins 001.fui")[0].1.to_vec(), ["fui"]);
     }
 
     /// The Save As format guard must not fire on a rendered WAV: `.wav` is not a

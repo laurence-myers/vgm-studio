@@ -211,6 +211,19 @@ fn instruments_exports_a_bank_or_a_file_per_instrument() {
         stdout_of(&output).contains("Ins 001"),
         "--list adds the table"
     );
+
+    // And for Furnace.
+    let output = run(&[
+        "instruments",
+        input.to_str().unwrap(),
+        "--export",
+        out.to_str().unwrap(),
+        "--format",
+        "fui",
+    ]);
+    assert!(output.status.success(), "export failed: {output:?}");
+    let instrument = std::fs::read(out.join("small - Ins 001.fui")).unwrap();
+    assert!(instrument.starts_with(b"FINS"));
 }
 
 #[test]

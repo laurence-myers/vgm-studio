@@ -99,9 +99,17 @@ impl VgmStudioApp {
                 ),
             ));
         }
+        let format = self
+            .dialogs
+            .instruments
+            .as_ref()
+            .map(InstrumentsDialog::export_format);
         self.on_open_instruments(set.options.merge_modulator_level);
         if let Some(dialog) = self.dialogs.instruments.as_mut() {
             dialog.carry_over(names, selected);
+            if let Some(format) = format {
+                dialog.set_export_format(format);
+            }
         }
     }
 

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use egui_extras::{Column, TableBuilder};
 use vgms_core::OplType;
+use vgms_core::opl_patch::fui;
 use vgms_core::opl_patch::macros::{self, MotionSet, PatchMotion};
 use vgms_core::opl_patch::rewrite::MacroEdit;
 use vgms_core::opl_patch::wopl::{self, WoplInstrument};
@@ -29,6 +30,25 @@ use crate::theme::{Palette, bevel};
 const TABLE_HEIGHT: f32 = 170.0;
 /// The name field's width: a bank format's 32 characters and a little air.
 const NAME_WIDTH: f32 = 280.0;
+
+/// What Export writes for the selected instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFormat {
+    /// libADLMIDI's instrument file: ADLplug, discoDSP OPL, OPL3 Bank Editor.
+    #[default]
+    Opli,
+    /// Furnace's instrument file, the one that carries a macro.
+    Fui,
+}
+
+impl ExportFormat {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Opli => "OPLI (.opli)",
+            Self::Fui => "Furnace (.fui)",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct InstrumentsDialog {
@@ -48,9 +68,23 @@ pub struct InstrumentsDialog {
     song_name: String,
     /// Whether the song is a DRO, which applying an edit turns into a VGM.
     converts: bool,
+    /// What the Export button writes.
+    export_format: ExportFormat,
 }
 
 impl InstrumentsDialog {
+    /// What the Export button is set to write.
+    #[must_use]
+    pub fn export_format(&self) -> ExportFormat {
+        self.export_format
+    }
+
+    /// Sets what the Export button writes: the dialog's own choice, and how a
+    /// rebuilt dialog takes on its predecessor's.
+    pub fn set_export_format(&mut self, format: ExportFormat) {
+        self.export_format = format;
+    }
+
     #[must_use]
     pub fn new(set: Arc<PatchSet>, song_name: &str, converts: bool) -> Self {
         let motion = macros::analyse(&set);
@@ -62,6 +96,7 @@ impl InstrumentsDialog {
             selected: 0,
             song_name: song_name.to_owned(),
             converts,
+            export_format: ExportFormat::default(),
             set,
         }
     }
@@ -239,7 +274,8 @@ impl InstrumentsDialog {
         }));
     }
 
-    /// Saves the selected instrument's working copy as an OPLI file.
+    /// Saves the selected instrument's working copy, in the chosen format: an
+    /// OPLI file, or a Furnace instrument with its macro as edited.
     fn on_export_selected(&self, actions: &mut Vec<Action>) {
         let (Some(patch), Some(name)) = (
             self.patches.get(self.selected),
@@ -247,10 +283,36 @@ impl InstrumentsDialog {
         ) else {
             return;
         };
-        let instrument = WoplInstrument::from_patch(name, patch);
+        let stem = file_stem(name, "instrument");
+        let (suggested_name, bytes) = match self.export_format {
+            ExportFormat::Opli => (
+                format!("{stem}.opli"),
+                wopl::write_opli(&WoplInstrument::from_patch(name, patch)),
+            ),
+            ExportFormat::Fui => {
+                // The macro as the dialog has it: the song's steps, the
+                // dialog's values.
+                let edited = self.motion.patches[self.selected]
+                    .patch_macro
+                    .as_ref()
+                    .map(|found| {
+                        let mut found = found.clone();
+                        for (step, &value) in
+                            found.steps.iter_mut().zip(&self.step_values[self.selected])
+                        {
+                            step.value = value;
+                        }
+                        found
+                    });
+                let motion = edited
+                    .as_ref()
+                    .map(|found| (found, self.motion.tick_samples));
+                (format!("{stem}.fui"), fui::write_fui(name, patch, motion))
+            }
+        };
         actions.push(Action::File(FileAction::ExportInstruments {
-            suggested_name: format!("{}.opli", file_stem(name, "instrument")),
-            bytes: wopl::write_opli(&instrument),
+            suggested_name,
+            bytes,
         }));
     }
 
@@ -540,6 +602,19 @@ impl InstrumentsDialog {
             );
             super::text_field(ui, palette, &mut self.names[selected], NAME_WIDTH);
             ui.colored_label(palette.muted, entry.patch.kind.name());
+            // What the footer's Export writes. Beside the name because both
+            // are about the file, not the sound.
+            ui.add_space(16.0);
+            ui.label("Export as")
+                .on_hover_text(crate::strings::INSTRUMENTS_EXPORT_FORMAT_HOVER);
+            crate::theme::style_dropdown(ui, palette);
+            egui::ComboBox::from_id_salt("instrument-export-format")
+                .selected_text(self.export_format.label())
+                .show_ui(ui, |ui| {
+                    for format in [ExportFormat::Opli, ExportFormat::Fui] {
+                        ui.selectable_value(&mut self.export_format, format, format.label());
+                    }
+                });
         });
         for note in entry_notes(entry) {
             ui.colored_label(palette.muted, note);
@@ -1040,6 +1115,50 @@ mod tests {
         assert_eq!(moves.lfos.len(), 1);
         assert_eq!(moves.lfos[0].notes, 9);
         assert_eq!(moves.lfos[0].period_ticks, 4);
+    }
+
+    /// Exported for Furnace, the instrument takes its macro with it -- as the
+    /// dialog has it, edits included.
+    #[test]
+    fn a_furnace_export_carries_the_macro_as_edited() {
+        let mut dialog = macro_dialog();
+        dialog.set_export_format(ExportFormat::Fui);
+        dialog.set_macro_step(1, 9);
+
+        let mut actions = Vec::new();
+        dialog.on_export_selected(&mut actions);
+        let [
+            Action::File(FileAction::ExportInstruments {
+                suggested_name,
+                bytes,
+            }),
+        ] = &actions[..]
+        else {
+            panic!("expected an export, got {actions:?}")
+        };
+        assert_eq!(suggested_name, "Ins 001.fui");
+        assert!(bytes.starts_with(b"FINS"));
+        // Operator 2's level macro: the patch's own level, then +3, then the
+        // edited +9, one value per 60 Hz tick.
+        let at = bytes
+            .windows(2)
+            .position(|pair| pair == b"O2")
+            .expect("the carrier's macro block");
+        let block = &bytes[at + 4..];
+        // Header length, then the level macro (code 6), three ticks long.
+        assert_eq!(&block[..4], [8, 0, 6, 3]);
+        assert_eq!(&block[10..13], [0, 3, 9]);
+
+        // The default is still the format the VSTs load, with no macro in it.
+        let mut dialog = macro_dialog();
+        let mut actions = Vec::new();
+        dialog.set_macro_step(1, 9);
+        dialog.on_export_selected(&mut actions);
+        let [Action::File(FileAction::ExportInstruments { suggested_name, .. })] = &actions[..]
+        else {
+            panic!("expected an export, got {actions:?}")
+        };
+        assert_eq!(suggested_name, "Ins 001.opli");
     }
 
     #[test]

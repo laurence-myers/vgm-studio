@@ -3,14 +3,17 @@
 //! The command-line face of the editor's Instruments dialog. A VGM or DRO holds
 //! only register writes; this reads them back into instruments
 //! ([`vgms_core::opl_patch`]) and prints one row each, with the register bytes
-//! themselves so two rows can be compared by eye. `--export` writes them out in
-//! libADLMIDI's formats: one `.wopl` bank for the song, or one `.opli` file per
-//! instrument.
+//! themselves so two rows can be compared by eye, and under the table what the
+//! instruments do after their key-on: macros and software LFOs. `--export`
+//! writes them out in libADLMIDI's formats -- one `.wopl` bank for the song, or
+//! one `.opli` file per instrument -- or as Furnace `.fui` files, which are the
+//! ones that carry a macro.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use vgms_core::opl_patch::fui;
 use vgms_core::opl_patch::macros::{self, LfoKind};
 use vgms_core::opl_patch::wopl::{self, WoplInstrument};
 use vgms_core::opl_patch::{ExtractOptions, PatchEntry, PatchSet, extract_vgm};
@@ -24,6 +27,8 @@ pub enum Format {
     Wopl,
     /// One `.opli` file per instrument.
     Opli,
+    /// One Furnace `.fui` file per instrument, with its macro if it has one.
+    Fui,
 }
 
 #[derive(Debug, clap::Args)]
@@ -108,6 +113,23 @@ fn exports(set: &PatchSet, stem: &str, format: Format) -> Vec<(String, Vec<u8>)>
                 )
             })
             .collect(),
+        Format::Fui => {
+            let motion = macros::analyse(set);
+            set.patches
+                .iter()
+                .zip(&motion.patches)
+                .map(|(entry, moves)| {
+                    let found = moves
+                        .patch_macro
+                        .as_ref()
+                        .map(|found| (found, motion.tick_samples));
+                    (
+                        format!("{stem} - {}.fui", entry.name),
+                        fui::write_fui(&entry.name, &entry.patch, found),
+                    )
+                })
+                .collect()
+        }
     }
 }
 
@@ -343,6 +365,14 @@ mod tests {
         let set = extract_vgm(&file, ExtractOptions::default()).unwrap();
 
         let text = table(&set);
+        // Exported for Furnace, the macro goes with the instrument: operator
+        // 2's block, after the instrument itself.
+        let files = exports(&set, "macro", Format::Fui);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "macro - Ins 001.fui");
+        assert!(files[0].1.starts_with(b"FINS"));
+        assert!(files[0].1.windows(2).any(|pair| pair == b"O2"));
+
         assert!(text.contains("one tick is 16.7 ms"), "{text}");
         assert!(
             text.contains("Ins 001  macro on 3 of 3 notes: t1 Level (operator 2) +4"),
