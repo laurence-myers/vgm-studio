@@ -1,14 +1,17 @@
 //! Playing a patch by hand: the register writes that key a note *now*.
 //!
-//! The audition ([`super::audition`]) is a whole song with one note in it,
-//! written out before it is heard. A keyboard cannot work that way -- how long
-//! a key is held is not known when it goes down -- so this is the other half:
+//! A song is a log written before it is heard. A keyboard cannot work that way
+//! -- how long a key is held is not known when it goes down -- so
 //! [`LiveVoices`] turns "this key went down" and "this key came up" into the
 //! register writes for them, to be made on a chip that is already running.
 //! What it runs is [`keyboard_bed_vgm`], a song with no notes in it at all.
 //!
-//! As with the audition, the chip is always a YMF262: it plays every OPL2 patch
-//! as an OPL2 does, and nothing else can play a four-operator one.
+//! This is also the one account of how a patch is put on the chip. The
+//! audition ([`super::audition`]) is a single key struck and let go, with the
+//! writes this module makes for it written down as a VGM.
+//!
+//! The chip is always a YMF262: it plays every OPL2 patch as an OPL2 does, and
+//! nothing else can play a four-operator one.
 //!
 //! # Voices
 //!
@@ -23,7 +26,6 @@
 //! second note of the same instrument is then two writes -- pitch and key --
 //! rather than a dozen, which matters to a core that paces its writes.
 
-use super::audition::{PAN_BOTH, ymf262_vgm};
 use super::extract::Pitch;
 use super::patch::{OplPatch, PatchKind};
 use super::slots::{
@@ -32,9 +34,12 @@ use super::slots::{
 };
 use crate::error::Result;
 use crate::regdata::PERCUSSION_REGISTER;
+use crate::song::OplType;
 use crate::util::VGM_SAMPLE_RATE;
 use crate::vgm::VgmFile;
 use crate::vgm::data::{append_wait, command};
+use crate::vgm::header::offset;
+use crate::vgm::io::{put_chip_clocks, synthesise_header};
 
 /// How long the bed is. Not how long a keyboard can be played: whoever plays
 /// the bed loops it, end to start, for as long as the keyboard is in use (the
@@ -80,6 +85,46 @@ pub fn keyboard_bed_vgm(name: &str) -> Result<VgmFile> {
     let mut stream = vec![command::YMF262_PORT_1, OPL3_ENABLE, 0x01];
     append_wait(&mut stream, total);
     ymf262_vgm(name, &stream, total)
+}
+
+/// Both stereo outputs on, for a `0xC0` write. A YMF262 in OPL3 mode sounds
+/// nothing on a channel with neither bit set.
+pub(super) const PAN_BOTH: u8 = 0x30;
+
+/// Appends `writes` to a YMF262 command stream, as the VGM commands that make
+/// them: what was played by hand, written down.
+pub(super) fn push_writes(stream: &mut Vec<u8>, writes: &[RegWrite]) {
+    for write in writes {
+        let opcode = if write.port == 0 {
+            command::YMF262_PORT_0
+        } else {
+            command::YMF262_PORT_1
+        };
+        stream.extend_from_slice(&[opcode, write.reg, write.value]);
+    }
+}
+
+/// A YMF262 VGM named `name` whose commands are `stream` (with no end marker)
+/// and which lasts `total_samples`.
+///
+/// # Errors
+/// If the assembled file does not read back -- a bug in the caller's stream.
+pub(super) fn ymf262_vgm(name: &str, stream: &[u8], total_samples: u64) -> Result<VgmFile> {
+    let put_u32 = |bytes: &mut [u8], at: usize, value: u32| {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let mut bytes = synthesise_header();
+    put_chip_clocks(&mut bytes, OplType::Opl3)?;
+    put_u32(
+        &mut bytes,
+        offset::TOTAL_SAMPLES,
+        u32::try_from(total_samples).unwrap_or(u32::MAX),
+    );
+    bytes.extend_from_slice(stream);
+    bytes.push(command::END);
+    let eof = (bytes.len() - offset::EOF) as u32;
+    put_u32(&mut bytes, offset::EOF, eof);
+    crate::vgm::file::read(name, &bytes)
 }
 
 /// The pitch of MIDI note `note` (69 is concert A) as a YMF262 holds it: the
@@ -198,8 +243,17 @@ impl LiveVoices {
     /// another kind than the one being played -- or other depths -- sets the
     /// chip up afresh, which lets go of everything held.
     pub fn note_on(&mut self, patch: &OplPatch, note: u8, depth: u8) -> Vec<RegWrite> {
-        let patch = patch.canonical();
         let note = note.min(NOTE_MAX);
+        self.key_on(patch, note, note_pitch(note), depth)
+    }
+
+    /// [`Self::note_on`] at a pitch of the caller's choosing: `key` is only
+    /// the name the note is let go by ([`Self::note_off`]). For a note that is
+    /// not one of a keyboard's -- an audition plays an instrument at the pitch
+    /// its song does, which need not be a note of any scale.
+    pub fn key_on(&mut self, patch: &OplPatch, key: u8, pitch: Pitch, depth: u8) -> Vec<RegWrite> {
+        let patch = patch.canonical();
+        let note = key;
         let layout = Layout {
             kind: patch.kind,
             depth: depth & 0xC0,
@@ -244,7 +298,6 @@ impl LiveVoices {
         let Some(voice) = self.allocate(note) else {
             return writes;
         };
-        let pitch = note_pitch(note);
         match layout.kind {
             PatchKind::Drum(drum) => {
                 let idle = layout.rhythm_register();
@@ -471,24 +524,12 @@ mod tests {
         patch
     }
 
-    /// `writes` as VGM commands.
-    fn commands(stream: &mut Vec<u8>, writes: &[RegWrite]) {
-        for write in writes {
-            let opcode = if write.port == 0 {
-                command::YMF262_PORT_0
-            } else {
-                command::YMF262_PORT_1
-            };
-            stream.extend_from_slice(&[opcode, write.reg, write.value]);
-        }
-    }
-
     /// What was played by hand, written down as a song: the bed's set-up,
     /// then each burst of writes with a tenth of a second after it.
     fn performance(bursts: &[Vec<RegWrite>]) -> VgmFile {
         let mut stream = vec![command::YMF262_PORT_1, OPL3_ENABLE, 0x01];
         for burst in bursts {
-            commands(&mut stream, burst);
+            push_writes(&mut stream, burst);
             append_wait(&mut stream, 4410);
         }
         ymf262_vgm("played.vgm", &stream, 4410 * bursts.len() as u64).unwrap()

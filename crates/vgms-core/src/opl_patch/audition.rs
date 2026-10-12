@@ -8,25 +8,19 @@
 //! It is always a YMF262, whatever chip the patch came from: an OPL3 plays
 //! every OPL2 patch as the OPL2 does, and nothing else can play a four-operator
 //! one.
+//!
+//! The writes themselves are [`LiveVoices`]': the audition is one key of the
+//! Instruments keyboard, struck and let go, written down with the time
+//! between. There is one account of how a patch is put on the chip, so the
+//! Audition button and a key cannot come to play an instrument differently.
 
 use super::extract::Pitch;
-use super::patch::{OplPatch, PatchKind};
-use super::slots::{
-    FEEDBACK_CONNECTION, FOUR_OP_ENABLE, FREQUENCY_LOW, KEY_ON, KEY_ON_BIT, OPERATOR_REGISTERS,
-    OPL3_ENABLE, RHYTHM_BIT,
-};
+use super::live::{LiveVoices, push_writes, ymf262_vgm};
+use super::patch::OplPatch;
 use crate::error::Result;
-use crate::regdata::PERCUSSION_REGISTER;
-use crate::song::OplType;
 use crate::util::VGM_SAMPLE_RATE;
 use crate::vgm::VgmFile;
-use crate::vgm::data::{append_wait, command};
-use crate::vgm::header::offset;
-use crate::vgm::io::{put_chip_clocks, synthesise_header};
-
-/// Both stereo outputs on, for a `0xC0` write. A YMF262 in OPL3 mode sounds
-/// nothing on a channel with neither bit set.
-pub(super) const PAN_BOTH: u8 = 0x30;
+use crate::vgm::data::append_wait;
 
 /// How to play the patch being auditioned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,9 +61,8 @@ fn samples(ms: u32) -> u64 {
     u64::from(ms) * u64::from(VGM_SAMPLE_RATE) / 1000
 }
 
-fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
-    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
+/// The one key an audition strikes. Any name would do: nothing else is held.
+const KEY: u8 = 0;
 
 /// A YMF262 VGM named `name` that keys `patch` once, as `audition` says.
 ///
@@ -77,110 +70,33 @@ fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
 /// If the assembled file does not read back -- which would be a bug here, not
 /// bad input.
 pub fn audition_vgm(name: &str, patch: &OplPatch, audition: Audition) -> Result<VgmFile> {
-    let patch = patch.canonical();
     let pitch = if audition.pitch.fnum == 0 {
         Audition::A440
     } else {
         audition.pitch
     };
-    let depth = audition.depth & 0xC0;
-    // A melodic voice plays on the first channel (and its pair); a drum on the
-    // channel rhythm mode gives it.
-    let channel = match patch.kind {
-        PatchKind::Drum(drum) => drum.channel(),
-        PatchKind::TwoOp | PatchKind::FourOp => 0,
-    };
-
+    let (hold, release) = (samples(audition.hold_ms), samples(audition.release_ms));
+    // A keyboard with nothing held: its first key sets the chip up -- OPL3
+    // mode, which is what unlocks the eight waveforms and the pairs -- loads
+    // the patch on its first voice and keys it.
+    let mut voices = LiveVoices::new();
     let mut stream = Vec::new();
-    let low = |stream: &mut Vec<u8>, reg: u8, value: u8| {
-        stream.extend_from_slice(&[command::YMF262_PORT_0, reg, value]);
-    };
-    // OPL3 mode first: it is what unlocks the eight waveforms and the pairs.
-    stream.extend_from_slice(&[command::YMF262_PORT_1, OPL3_ENABLE, 0x01]);
-    let pairs = u8::from(patch.kind == PatchKind::FourOp);
-    stream.extend_from_slice(&[command::YMF262_PORT_1, FOUR_OP_ENABLE, pairs]);
-    low(&mut stream, PERCUSSION_REGISTER, depth);
-
-    let (slots, count) = patch.kind.slots(channel);
-    for (op, &slot) in slots[..count].iter().enumerate() {
-        for (group, base) in OPERATOR_REGISTERS.iter().enumerate() {
-            low(&mut stream, base + slot, patch.ops[op].byte(group));
-        }
-    }
-    for (which, feedback) in patch.kind.feedback_channels(channel).iter().enumerate() {
-        if let Some(feedback) = feedback {
-            low(
-                &mut stream,
-                FEEDBACK_CONNECTION + feedback,
-                patch.fb_conn[which] | PAN_BOTH,
-            );
-        }
-    }
-
-    let pitch_high = (pitch.block & 0x07) << 2 | ((pitch.fnum >> 8) & 0x03) as u8;
-    match patch.kind {
-        PatchKind::Drum(drum) => {
-            // The drums take their pitch from channels 7-9 between them (the
-            // noise generator reads two of them at once), so all three get it;
-            // their own key bits stay off.
-            for rhythm_channel in 6..9 {
-                low(
-                    &mut stream,
-                    FREQUENCY_LOW + rhythm_channel,
-                    pitch.fnum as u8,
-                );
-                low(&mut stream, KEY_ON + rhythm_channel, pitch_high);
-                if rhythm_channel != channel || patch.kind.feedback_channels(channel)[0].is_none() {
-                    low(&mut stream, FEEDBACK_CONNECTION + rhythm_channel, PAN_BOTH);
-                }
-            }
-            low(&mut stream, PERCUSSION_REGISTER, depth | RHYTHM_BIT);
-            low(
-                &mut stream,
-                PERCUSSION_REGISTER,
-                depth | RHYTHM_BIT | drum.key_bit(),
-            );
-            append_wait(&mut stream, samples(audition.hold_ms));
-            low(&mut stream, PERCUSSION_REGISTER, depth | RHYTHM_BIT);
-        }
-        PatchKind::TwoOp | PatchKind::FourOp => {
-            low(&mut stream, FREQUENCY_LOW + channel, pitch.fnum as u8);
-            low(&mut stream, KEY_ON + channel, pitch_high | KEY_ON_BIT);
-            append_wait(&mut stream, samples(audition.hold_ms));
-            low(&mut stream, KEY_ON + channel, pitch_high);
-        }
-    }
-    append_wait(&mut stream, samples(audition.release_ms));
-
-    let total = samples(audition.hold_ms) + samples(audition.release_ms);
-    ymf262_vgm(name, &stream, total)
-}
-
-/// A YMF262 VGM named `name` whose commands are `stream` (with no end marker)
-/// and which lasts `total_samples`.
-///
-/// # Errors
-/// If the assembled file does not read back -- a bug in the caller's stream.
-pub(super) fn ymf262_vgm(name: &str, stream: &[u8], total_samples: u64) -> Result<VgmFile> {
-    let mut bytes = synthesise_header();
-    put_chip_clocks(&mut bytes, OplType::Opl3)?;
-    put_u32(
-        &mut bytes,
-        offset::TOTAL_SAMPLES,
-        u32::try_from(total_samples).unwrap_or(u32::MAX),
+    push_writes(
+        &mut stream,
+        &voices.key_on(patch, KEY, pitch, audition.depth),
     );
-    bytes.extend_from_slice(stream);
-    bytes.push(command::END);
-    let eof = (bytes.len() - offset::EOF) as u32;
-    put_u32(&mut bytes, offset::EOF, eof);
-    crate::vgm::file::read(name, &bytes)
+    append_wait(&mut stream, hold);
+    push_writes(&mut stream, &voices.note_off(KEY));
+    append_wait(&mut stream, release);
+    ymf262_vgm(name, &stream, hold + release)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opl_patch::live::PAN_BOTH;
     use crate::opl_patch::slots::DrumKind;
-    use crate::opl_patch::{ExtractOptions, Operator, extract_vgm};
+    use crate::opl_patch::{ExtractOptions, Operator, PatchKind, extract_vgm};
 
     fn piano() -> OplPatch {
         let mut patch = OplPatch::blank(PatchKind::TwoOp);
