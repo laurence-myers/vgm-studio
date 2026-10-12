@@ -334,6 +334,22 @@ impl PatchField {
         }
     }
 
+    /// How the field is named where its operator is not already a column: in a
+    /// sentence, a list, a macro step.
+    #[must_use]
+    pub fn label(self, kind: PatchKind) -> String {
+        match self {
+            Self::Op { op, field } => format!("{} (operator {})", field.name(), op + 1),
+            Self::Feedback => "Feedback".to_owned(),
+            // A four-operator voice has two connection bits; together they pick
+            // one of its four algorithms.
+            Self::Connection(which) if matches!(kind, PatchKind::FourOp) => {
+                format!("Connection {}", which + 1)
+            }
+            Self::Connection(_) => "Connection".to_owned(),
+        }
+    }
+
     /// A stable `0..51` position, for [`FieldSet`].
     const fn bit(self) -> u32 {
         match self {

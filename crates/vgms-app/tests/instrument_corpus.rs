@@ -12,6 +12,7 @@
 //! ```
 
 use vgms_app::corpus::{self, ChipIndex};
+use vgms_core::opl_patch::macros::{self, LfoKind};
 use vgms_core::opl_patch::rewrite;
 use vgms_core::opl_patch::{ExtractOptions, OpField, PatchField, PatchSet, extract_vgm};
 use vgms_core::vgm::ChipKind;
@@ -136,6 +137,7 @@ fn every_opl_file_in_the_corpus_extracts() {
         let mut merged_total = 0usize;
         let mut with_families = 0usize;
         let mut with_mutations = 0usize;
+        let (mut with_macros, mut macros, mut with_vibrato, mut with_tremolo) = (0, 0, 0, 0);
         let mut edited = 0usize;
         let mut edits_that_added = 0usize;
         for relative in index.files(chip) {
@@ -169,6 +171,31 @@ fn every_opl_file_in_the_corpus_extracts() {
             // Every note belongs to a patch, and every patch to its notes.
             let counted: usize = set.patches.iter().map(|entry| entry.note_count).sum();
             assert_eq!(counted, set.notes.len(), "{}", path.display());
+
+            // What the instruments do after the key-on. A macro's carriers are
+            // notes of its own patch, and never more than it has.
+            let motion = macros::analyse(&set);
+            let found = motion
+                .patches
+                .iter()
+                .filter(|moves| moves.patch_macro.is_some())
+                .count();
+            macros += found;
+            with_macros += usize::from(found > 0);
+            let has = |kind: LfoKind| {
+                motion
+                    .patches
+                    .iter()
+                    .any(|moves| moves.lfos.iter().any(|lfo| lfo.kind == kind))
+            };
+            with_vibrato += usize::from(has(LfoKind::Vibrato));
+            with_tremolo += usize::from(has(LfoKind::Tremolo));
+            for (entry, moves) in set.patches.iter().zip(&motion.patches) {
+                if let Some(found) = &moves.patch_macro {
+                    assert!(found.carriers <= entry.note_count, "{}", path.display());
+                    assert!(!found.steps.is_empty(), "{}", path.display());
+                }
+            }
 
             let merged = extract_vgm(
                 &file,
@@ -214,6 +241,9 @@ fn every_opl_file_in_the_corpus_extracts() {
         );
         println!(
             "         {with_families} files with a modulator-level family, {with_mutations} with a mid-note mutation"
+        );
+        println!(
+            "         {with_macros} files with a macro ({macros} macros), {with_vibrato} with a software vibrato, {with_tremolo} with a software tremolo"
         );
         println!(
             "         {edited} files edited and restored; {edits_that_added} needed writes added (instruments sharing registers)"

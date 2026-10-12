@@ -623,16 +623,7 @@ fn field_widget(
 
 /// How a field is named outside the grid, where its operator is not a column.
 fn field_label(field: PatchField, kind: PatchKind) -> String {
-    match field {
-        PatchField::Op { op, field } => format!("{} (operator {})", field.name(), op + 1),
-        PatchField::Feedback => "Feedback".to_owned(),
-        // A four-operator voice has two connection bits; together they pick one
-        // of its four algorithms.
-        PatchField::Connection(which) if kind == PatchKind::FourOp => {
-            format!("Connection {}", which + 1)
-        }
-        PatchField::Connection(_) => "Connection".to_owned(),
-    }
+    field.label(kind)
 }
 
 fn voice_field_hover(field: PatchField) -> &'static str {

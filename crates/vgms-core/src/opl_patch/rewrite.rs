@@ -664,104 +664,11 @@ fn feedback_fields(which: u8) -> Vec<(PatchField, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opl_patch::extract::ExtractOptions;
     use crate::opl_patch::patch::PatchKind;
     use crate::opl_patch::slots::DrumKind;
-    use crate::vgm::data::opl_write_opcode;
-    use crate::vgm::header::offset;
-    use crate::vgm::io::{put_chip_clocks, synthesise_header};
-
-    /// A hand-built OPL VGM stream.
-    struct Song {
-        opl_type: OplType,
-        stream: Vec<u8>,
-        samples: u32,
-        rows: usize,
-    }
-
-    impl Song {
-        fn new(opl_type: OplType) -> Self {
-            Self {
-                opl_type,
-                stream: Vec::new(),
-                samples: 0,
-                rows: 0,
-            }
-        }
-
-        fn write_to(&mut self, bank: Bank, reg: u8, value: u8) -> &mut Self {
-            let opcode = opl_write_opcode(self.opl_type, bank).unwrap();
-            self.stream.extend_from_slice(&[opcode, reg, value]);
-            self.rows += 1;
-            self
-        }
-
-        fn low(&mut self, reg: u8, value: u8) -> &mut Self {
-            self.write_to(Bank::Low, reg, value)
-        }
-
-        fn wait(&mut self, samples: u16) -> &mut Self {
-            self.stream.push(0x61);
-            self.stream.extend_from_slice(&samples.to_le_bytes());
-            self.samples += u32::from(samples);
-            self.rows += 1;
-            self
-        }
-
-        fn load(&mut self, channel: u8, modulator: [u8; 5], carrier: [u8; 5], fb: u8) -> &mut Self {
-            let [m, c] = ChannelId::new(Bank::Low, channel).slots();
-            for (group, base) in OPERATOR_REGISTERS.iter().enumerate() {
-                self.low(base + m, modulator[group]);
-                self.low(base + c, carrier[group]);
-            }
-            self.low(0xC0 + channel, fb)
-        }
-
-        fn key_on(&mut self, channel: u8) -> &mut Self {
-            self.low(0xA0 + channel, 0x98).low(0xB0 + channel, 0x31)
-        }
-
-        fn key_off(&mut self, channel: u8) -> &mut Self {
-            self.low(0xB0 + channel, 0x11)
-        }
-
-        /// A note of a patch that is already loaded.
-        fn note(&mut self, channel: u8, samples: u16) -> &mut Self {
-            self.key_on(channel)
-                .wait(samples)
-                .key_off(channel)
-                .wait(100)
-        }
-
-        fn file(&self) -> VgmFile {
-            let mut bytes = synthesise_header();
-            put_chip_clocks(&mut bytes, self.opl_type).unwrap();
-            bytes[offset::TOTAL_SAMPLES..offset::TOTAL_SAMPLES + 4]
-                .copy_from_slice(&self.samples.to_le_bytes());
-            bytes.extend_from_slice(&self.stream);
-            bytes.push(END_OF_DATA);
-            let eof = (bytes.len() - offset::EOF) as u32;
-            bytes[offset::EOF..offset::EOF + 4].copy_from_slice(&eof.to_le_bytes());
-            crate::vgm::file::read("song.vgm", &bytes).unwrap()
-        }
-    }
-
-    const PIANO_MOD: [u8; 5] = [0x21, 0x1A, 0xF2, 0x53, 0x00];
-    const PIANO_CAR: [u8; 5] = [0x01, 0x04, 0xF3, 0x74, 0x00];
-    const BASS_MOD: [u8; 5] = [0x02, 0x10, 0xC4, 0x25, 0x00];
-    const BASS_CAR: [u8; 5] = [0x01, 0x00, 0xD5, 0x36, 0x00];
-
-    fn extract(file: &VgmFile) -> PatchSet {
-        extract_vgm(file, ExtractOptions::default()).unwrap()
-    }
-
-    fn bytes(file: &VgmFile) -> Vec<u8> {
-        crate::vgm::file::write(file).unwrap()
-    }
-
-    fn op(op: u8, field: OpField) -> PatchField {
-        PatchField::Op { op, field }
-    }
+    use crate::opl_patch::test_song::{
+        BASS_CAR, BASS_MOD, PIANO_CAR, PIANO_MOD, Song, bytes, extract, op,
+    };
 
     /// `patch` with one field set.
     fn edited(patch: OplPatch, field: PatchField, value: u8) -> OplPatch {

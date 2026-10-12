@@ -28,12 +28,16 @@
 //! | [`audition`] | a one-note VGM for hearing a patch on its own |
 //! | [`wopl`] | the libADLMIDI instrument (`.opli`) and bank (`.wopl`) files |
 //! | [`rewrite`] | re-emitting a song with an instrument changed |
+//! | [`macros`] | what every note of an instrument does after its key-on, and software LFOs |
 
 pub mod audition;
 pub mod extract;
+pub mod macros;
 pub mod patch;
 pub mod rewrite;
 pub mod slots;
+#[cfg(test)]
+pub(crate) mod test_song;
 pub mod wopl;
 
 pub use audition::{Audition, audition_vgm};

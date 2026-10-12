@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use vgms_core::opl_patch::macros::{self, LfoKind};
 use vgms_core::opl_patch::wopl::{self, WoplInstrument};
 use vgms_core::opl_patch::{ExtractOptions, PatchEntry, PatchSet, extract_vgm};
 
@@ -213,6 +214,77 @@ fn table(set: &PatchSet) -> String {
         }
         text.push('\n');
     }
+    text.push_str(&motion_lines(set));
+    text
+}
+
+/// What the instruments do after their key-on, a line each: the macro every
+/// note makes, software vibrato and tremolo, and how many notes carry changes
+/// of their own. Nothing at all for a song whose instruments hold still.
+fn motion_lines(set: &PatchSet) -> String {
+    let motion = macros::analyse(set);
+    let mut text = String::new();
+    for (entry, moves) in set.patches.iter().zip(&motion.patches) {
+        if moves.is_still() {
+            continue;
+        }
+        if text.is_empty() {
+            let _ = writeln!(
+                text,
+                "after the key-on (one tick is {:.1} ms):",
+                f64::from(motion.tick_samples) / 44.1
+            );
+        }
+        if let Some(found) = &moves.patch_macro {
+            let steps: Vec<String> = found
+                .steps
+                .iter()
+                .map(|step| {
+                    let value = if step.is_relative() {
+                        format!("{:+}", step.value)
+                    } else {
+                        step.value.to_string()
+                    };
+                    format!(
+                        "t{} {} {value}",
+                        step.tick,
+                        step.field.label(entry.patch.kind)
+                    )
+                })
+                .collect();
+            let _ = writeln!(
+                text,
+                "  {}  macro on {} of {} notes: {}",
+                entry.name,
+                found.carriers,
+                entry.note_count,
+                steps.join(", ")
+            );
+        }
+        for lfo in &moves.lfos {
+            let unit = match lfo.kind {
+                LfoKind::Vibrato => "frequency-number units",
+                LfoKind::Tremolo => "level steps",
+            };
+            let _ = writeln!(
+                text,
+                "  {}  software {} on {} note(s): {} {unit} deep, every {} ticks ({} ms)",
+                entry.name,
+                lfo.kind.name(),
+                lfo.notes,
+                lfo.depth,
+                lfo.period_ticks,
+                motion.ticks_to_ms(lfo.period_ticks)
+            );
+        }
+        if moves.loose_notes > 0 {
+            let _ = writeln!(
+                text,
+                "  {}  {} note(s) carry changes of their own",
+                entry.name, moves.loose_notes
+            );
+        }
+    }
     text
 }
 
@@ -240,6 +312,42 @@ mod tests {
         let first = lines.iter().find(|line| line.contains("Ins 001")).unwrap();
         assert_eq!(first.matches(" | ").count(), 2, "{first}");
         assert!(first.contains("fb "), "{first}");
+        // Nothing in this jingle moves after its key-on, so nothing is said.
+        assert!(!text.contains("after the key-on"), "{text}");
+    }
+
+    #[test]
+    fn a_macro_is_listed_under_the_table() {
+        // Three notes of one instrument, each dropping its carrier's level by
+        // four a tick after the key-on.
+        let mut stream = vec![
+            0x5A, 0x20, 0x21, 0x5A, 0x40, 0x1A, 0x5A, 0x60, 0xF2, 0x5A, 0x80, 0x53, //
+            0x5A, 0x23, 0x01, 0x5A, 0x63, 0xF3, 0x5A, 0x83, 0x74, 0x5A, 0xC0, 0x08,
+        ];
+        for _ in 0..3 {
+            stream.extend_from_slice(&[
+                0x5A, 0x43, 0x02, 0x5A, 0xA0, 0x98, 0x5A, 0xB0, 0x31, // level, key on
+                0x62, // one 60 Hz tick
+                0x5A, 0x43, 0x06, // four quieter
+                0x62, 0x62, 0x62, //
+                0x5A, 0xB0, 0x11, 0x62, // key off
+            ]);
+        }
+        let mut bytes = vgms_core::vgm::io::synthesise_header();
+        bytes[0x50..0x54].copy_from_slice(&3_579_545u32.to_le_bytes());
+        bytes.extend_from_slice(&stream);
+        bytes.push(0x66);
+        let eof = (bytes.len() - 4) as u32;
+        bytes[4..8].copy_from_slice(&eof.to_le_bytes());
+        let file = vgms_core::vgm::file::read("macro.vgm", &bytes).unwrap();
+        let set = extract_vgm(&file, ExtractOptions::default()).unwrap();
+
+        let text = table(&set);
+        assert!(text.contains("one tick is 16.7 ms"), "{text}");
+        assert!(
+            text.contains("Ins 001  macro on 3 of 3 notes: t1 Level (operator 2) +4"),
+            "{text}"
+        );
     }
 
     #[test]
