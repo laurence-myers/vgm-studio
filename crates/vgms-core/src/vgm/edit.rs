@@ -97,6 +97,17 @@ pub fn editable_targets(header: &VgmHeader) -> Vec<ChipTarget> {
     targets
 }
 
+/// Whether the file declares any chip a row may be written to --
+/// [`editable_targets`] not empty, without building the list (the menu asks
+/// every frame).
+#[must_use]
+pub fn has_editable_target(header: &VgmHeader) -> bool {
+    header
+        .chips()
+        .iter()
+        .any(|chip| !ports(chip.kind).is_empty())
+}
+
 /// The register and value limits of a write to `target`, inclusive: the
 /// largest address and the largest value.
 #[must_use]
@@ -385,6 +396,21 @@ mod tests {
             [target(ChipKind::Ym3812, 0, 0)]
         );
         assert!(editable_targets(&header(&[(ChipKind::Ym2612, false)])).is_empty());
+
+        // The cheap question agrees with the list.
+        for chips in [
+            &[(ChipKind::Ym3812, false)][..],
+            &[(ChipKind::Sn76489, false), (ChipKind::Ymf262, true)],
+            &[(ChipKind::Ym2612, false)],
+            &[],
+        ] {
+            let header = header(chips);
+            assert_eq!(
+                has_editable_target(&header),
+                !editable_targets(&header).is_empty(),
+                "{chips:?}"
+            );
+        }
     }
 
     /// Every write this module spells decodes back to the same write.

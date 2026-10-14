@@ -83,6 +83,16 @@ impl Editor {
             .map_or_else(Vec::new, |file| edit::editable_targets(&file.header))
     }
 
+    /// Whether [`Self::row_targets`] would offer anything, without building
+    /// it: the menu asks every frame.
+    #[must_use]
+    pub fn can_insert_rows(&self) -> bool {
+        self.vgm
+            .as_ref()
+            .filter(|file| file.stream().is_some())
+            .is_some_and(|file| edit::has_editable_target(&file.header))
+    }
+
     /// Sets row `index` to `value`, undoably ("Edit Instruction"). Returns
     /// whether anything changed: a value the row already holds is no edit.
     ///
