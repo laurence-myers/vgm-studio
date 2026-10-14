@@ -74,27 +74,31 @@ fn enter_edits_the_selected_row_and_ctrl_z_puts_it_back() {
     );
 }
 
-/// Two presses of the primary button at `pos` in one frame, with
-/// `modifiers` held: egui reads the second as a double-click.
+/// Two clicks of the primary button at `pos`, a frame apart, with
+/// `modifiers` held: as a real double-click arrives -- each click its own
+/// click to the widget, and the second, within egui's double-click delay,
+/// also a double-click.
 fn double_click(
     harness: &mut Harness<'static, VgmStudioApp>,
     pos: egui::Pos2,
     modifiers: Modifiers,
 ) {
-    let events = &mut harness.input_mut().events;
-    events.push(egui::Event::PointerMoved(pos));
+    harness.input_mut().modifiers = modifiers;
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(pos));
     for _ in 0..2 {
         for pressed in [true, false] {
-            events.push(egui::Event::PointerButton {
+            harness.input_mut().events.push(egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers,
             });
         }
+        harness.step();
     }
-    harness.input_mut().modifiers = modifiers;
-    harness.run();
     harness.input_mut().modifiers = Modifiers::NONE;
     harness.run();
 }
@@ -152,6 +156,27 @@ fn a_held_enter_does_not_ok_the_dialog_it_opened() {
     );
     harness.input_mut().events.push(enter(false));
     harness.run();
+}
+
+/// Where a row cannot be edited -- any row of a DRO -- a double-click is the
+/// two clicks it always was: a Ctrl+double-click toggles the row out and back
+/// in, and the range around it stays.
+#[test]
+fn a_double_click_where_nothing_can_be_edited_is_two_clicks() {
+    let (mut harness, _handles) = harness_with_song(&tone_song());
+    harness.state_mut().editor.selection.select_range(1, 3);
+    harness.run();
+    let row = harness.get_by_label("0x0002").rect().center();
+    double_click(&mut harness, row, Modifiers::COMMAND);
+    assert!(harness.state().dialogs.instruction.is_none());
+    assert_eq!(
+        harness.state().editor.selection.iter().collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_ne!(
+        harness.state().status,
+        crate::strings::APP_STATUS_ROWS_VGM_ONLY
+    );
 }
 
 #[test]

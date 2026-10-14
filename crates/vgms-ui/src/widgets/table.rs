@@ -173,9 +173,11 @@ fn instruction_row(
     });
 
     let response = row.response();
-    if response.double_clicked() {
+    if response.double_clicked() && editor.is_editable_row(index) {
         // The gesture for editing this row. Its second click must not be read
         // as a toggle: with Ctrl held, the pair would leave the row unselected.
+        // Where the row cannot be edited (any DRO row, another chip's write)
+        // it stays the two clicks it always was.
         editor.selection.select_only(index);
         return true;
     }

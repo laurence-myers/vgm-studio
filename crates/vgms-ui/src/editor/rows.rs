@@ -73,6 +73,18 @@ impl Editor {
             .ok_or(crate::strings::APP_STATUS_ROW_NOT_EDITABLE)
     }
 
+    /// Whether row `index` is one Edit Instruction can change: a wait, or a
+    /// write this app can spell, in a VGM.
+    #[must_use]
+    pub fn is_editable_row(&self, index: usize) -> bool {
+        self.vgm
+            .as_ref()
+            .and_then(vgms_core::VgmFile::stream)
+            .and_then(|stream| stream.get(index))
+            .and_then(RowValue::of)
+            .is_some()
+    }
+
     /// The chips, instances and ports a row of the loaded VGM may be written
     /// to. Empty for anything but a VGM whose stream walked.
     #[must_use]
