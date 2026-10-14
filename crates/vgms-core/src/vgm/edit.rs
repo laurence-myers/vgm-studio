@@ -146,7 +146,10 @@ pub fn encode_wait(samples: u32) -> Option<Box<[u8]>> {
 #[must_use]
 pub fn register_place(target: ChipTarget, addr: u16) -> Option<String> {
     match target.kind {
-        ChipKind::Ym3812 | ChipKind::Ymf262 => opl_register_place(target.port, addr),
+        // A dual OPL2's second chip is the high bank, as the bank column and
+        // the mixer number it (channels 10 to 18); an OPL3's is port 1.
+        ChipKind::Ym3812 => opl_register_place(target.instance, addr),
+        ChipKind::Ymf262 => opl_register_place(target.port, addr),
         _ => None,
     }
 }
@@ -175,10 +178,11 @@ fn operator_offset(addr: u16) -> Option<u8> {
 }
 
 /// An OPL's: the operator groups name a channel and its operator, the
-/// channel groups a channel. Port 1 of an OPL3 holds channels 10 to 18.
-fn opl_register_place(port: u8, addr: u16) -> Option<String> {
+/// channel groups a channel. The high register file (`bank` 1) holds
+/// channels 10 to 18.
+fn opl_register_place(bank: u8, addr: u16) -> Option<String> {
     let addr = u8::try_from(addr).ok()?;
-    let bank = Bank::from_bit(port);
+    let bank = Bank::from_bit(bank);
     let channel = |index: u8| ChannelId::new(bank, index).number();
     if let Some(offset) = operator_offset(u16::from(addr)) {
         let (index, operator) = slot_owner(offset)?;
@@ -448,6 +452,15 @@ mod tests {
         assert_eq!(place(opl2, 0x01), None);
         assert_eq!(place(opl2, 0x26), None);
         assert_eq!(place(target(ChipKind::Ym2612, 0, 0), 0x30), None);
+
+        // A dual OPL2's second chip is the high bank: channels 10 to 18, as
+        // the mixer and the bank column number them.
+        let second_opl2 = target(ChipKind::Ym3812, 1, 0);
+        assert_eq!(place(second_opl2, 0xB3).as_deref(), Some("channel 13"));
+        assert_eq!(
+            place(second_opl2, 0x43).as_deref(),
+            Some("channel 10, carrier")
+        );
 
         assert!(!reaches_chip(opl2, 0x26), "between operator slots");
         assert!(!reaches_chip(opl2, 0xFF));
