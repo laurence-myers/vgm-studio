@@ -100,6 +100,8 @@ pub(crate) const APP_STATUS_ROW_UNCHANGED: &str = "The row already holds that.";
 pub(crate) const APP_STATUS_ROW_EDITED: &str = "Instruction edited. Remember to save.";
 pub(crate) const APP_STATUS_ROW_INSERTED: &str = "Instruction inserted. Remember to save.";
 pub(crate) const APP_STATUS_ROW_GONE: &str = "That row is no longer in the song.";
+pub(crate) const APP_STATUS_EDIT_CHIP_NOT_IN_FILE: &str =
+    "A write can move only to a chip this VGM has.";
 pub(crate) const APP_STATUS_NO_WRITABLE_CHIP: &str =
     "Rows can be added for this VGM's own OPL2 or OPL3 only.";
 pub(crate) const APP_STATUS_INSERT_WRITES_ONLY: &str = "Only a register write can be inserted.";

@@ -119,7 +119,7 @@ impl Editor {
             // Insert's rule, which an edit must not be a way round.
             (RowValue::Write { target: own, .. }, RowValue::Write { target, .. }) => {
                 if target != own && !edit::editable_targets(&file.header).contains(&target) {
-                    return Err(crate::strings::APP_STATUS_NO_WRITABLE_CHIP.to_owned());
+                    return Err(crate::strings::APP_STATUS_EDIT_CHIP_NOT_IN_FILE.to_owned());
                 }
             }
             _ => return Err(crate::strings::APP_STATUS_ROW_NOT_EDITABLE.to_owned()),
@@ -672,7 +672,10 @@ mod tests {
             addr: 0x05,
             data: 0x01,
         };
-        assert!(editor.edit_row(0, opl2).is_err());
+        assert_eq!(
+            editor.edit_row(0, opl2),
+            Err(crate::strings::APP_STATUS_EDIT_CHIP_NOT_IN_FILE.to_owned())
+        );
         assert!(!editor.can_undo());
         assert_eq!(
             editor.vgm().unwrap().stream().unwrap().raw_command(0),
