@@ -291,17 +291,20 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
 
 /// Changes one row of a VGM or adds rows to it -- Edit Instruction, Insert
 /// Instruction, Insert Note Cut-offs -- remembering what it replaced and the
-/// header as it was, so undo restores both exactly.
+/// header fields it moved, so undo restores both exactly.
 ///
 /// A delta, like [`DeleteCommands`], not a copy of the file like
-/// [`ReplaceVgm`]: an edit of one row must not cost a copy of the song.
+/// [`ReplaceVgm`]: an edit of one row must not cost a copy of the song. And
+/// like `DeleteCommands` it restores only the header fields it moved, so an
+/// undo does not take back a metadata change made since.
 #[derive(Debug)]
 pub struct SpliceCommands {
     description: &'static str,
     edit: crate::vgm::StreamEdit,
-    /// What the splice took out, and the header before it. Captured on `apply`;
-    /// `None` while not applied, or when the splice was refused.
-    before: Option<(Option<Box<[u8]>>, crate::vgm::VgmHeader)>,
+    /// What the splice took out, and the header's stream fields before it.
+    /// Captured on `apply`; `None` while not applied, or when the splice was
+    /// refused.
+    before: Option<(Option<Box<[u8]>>, crate::vgm::header::StreamFields)>,
 }
 
 impl SpliceCommands {
@@ -327,9 +330,9 @@ impl UndoableCommand<VgmFile> for SpliceCommands {
     }
 
     fn apply(&mut self, file: &mut VgmFile) {
-        let header = file.header.clone();
+        let fields = file.header.stream_fields();
         self.before = match file.splice(&self.edit) {
-            Ok(removed) => Some((removed, header)),
+            Ok(removed) => Some((removed, fields)),
             Err(error) => {
                 log::error!("{}: {error}", self.description);
                 None
@@ -338,8 +341,8 @@ impl UndoableCommand<VgmFile> for SpliceCommands {
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
-        if let Some((removed, header)) = self.before.take() {
-            file.unsplice(&self.edit, removed.as_deref(), header);
+        if let Some((removed, fields)) = self.before.take() {
+            file.unsplice(&self.edit, removed.as_deref(), fields);
         }
     }
 }

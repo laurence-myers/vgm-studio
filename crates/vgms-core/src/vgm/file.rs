@@ -35,7 +35,7 @@ use crate::song::{OplType, slide_index_past_deletion};
 use crate::vgm::ChipKind;
 use crate::vgm::data::{Gd3Tag, VgmMeta};
 use crate::vgm::edit::StreamEdit;
-use crate::vgm::header::{LEGACY_DATA_START, VgmHeader, offset, widen_offset};
+use crate::vgm::header::{LEGACY_DATA_START, StreamFields, VgmHeader, offset, widen_offset};
 use crate::vgm::io::{is_gzipped, parse_gd3_tag, write_gd3_tag};
 use crate::vgm::projection::{OplProjection, opl_type_of};
 use crate::vgm::stream::{END_OF_DATA, VgmCommand, VgmStream};
@@ -812,10 +812,12 @@ impl VgmFile {
         Ok(removed)
     }
 
-    /// Undoes a [`Self::splice`]: `removed` is what it returned, and `header`
-    /// the header as it was before, restored verbatim -- exact, where working
-    /// the loop back out would not be.
-    pub fn unsplice(&mut self, edit: &StreamEdit, removed: Option<&[u8]>, header: VgmHeader) {
+    /// Undoes a [`Self::splice`]: `removed` is what it returned, and `fields`
+    /// the header's [`stream_fields`](VgmHeader::stream_fields) from before
+    /// it, put back verbatim -- exact, where working the loop back out would
+    /// not be. Nothing else in the header is touched, so a change made to it
+    /// since (the metadata dialog's, which is not undoable) survives.
+    pub fn unsplice(&mut self, edit: &StreamEdit, removed: Option<&[u8]>, fields: StreamFields) {
         if let VgmBody::Commands(stream) = &mut self.body {
             match (edit, removed) {
                 (StreamEdit::Replace { index, .. }, Some(bytes)) => {
@@ -828,7 +830,7 @@ impl VgmFile {
                 (StreamEdit::Replace { .. }, None) => {}
             }
         }
-        self.header = header;
+        self.header.restore_stream_fields(fields);
         self.refresh_opl();
     }
 
@@ -1804,6 +1806,54 @@ mod tests {
             undo.redo(&mut file);
             assert_eq!(write(&file).unwrap(), edited, "redo of {edit:?}");
         }
+    }
+
+    /// Undo puts back what the splice moved -- the loop and the length -- and
+    /// nothing else: a header change made since (the metadata dialog's, which
+    /// is not undoable) survives it.
+    #[test]
+    fn undoing_a_splice_keeps_a_later_header_change() {
+        use crate::undo::{SpliceCommands, UndoController};
+
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        let mut undo = UndoController::new();
+        undo.execute(
+            Box::new(SpliceCommands::new(
+                "Edit",
+                insert(0, &[&[0x52, 0x28, 0x01]], InsertSide::Above),
+            )),
+            &mut file,
+        );
+        assert!(file.header.set_loop_counts(2, 0x20));
+        assert!(file.header.set_volume_modifier(0x10));
+
+        undo.undo(&mut file);
+        assert_eq!(
+            (file.header.loop_base(), file.header.loop_modifier()),
+            (2, 0x20)
+        );
+        assert_eq!(file.header.volume_modifier(), 0x10);
+        assert_eq!(file.loop_index(), Some(2), "the loop is back on its row");
+        assert_eq!(file.len(), 5);
+    }
+
+    /// A loop-length field left set beside a zero loop offset -- "no loop" to
+    /// the spec, but bytes all the same -- comes back exactly.
+    #[test]
+    fn undoing_a_splice_restores_the_stored_fields_verbatim() {
+        use crate::undo::{SpliceCommands, UndoController};
+
+        let mut bytes = trimmable();
+        put_u32(&mut bytes, offset::LOOP_OFFSET, 0);
+        let mut file = read("t.vgm", &bytes).unwrap();
+        assert_eq!(file.header.loop_offset(), None);
+        let mut undo = UndoController::new();
+        undo.execute(
+            Box::new(SpliceCommands::new("Edit", replace(3, &[0x70]))),
+            &mut file,
+        );
+        undo.undo(&mut file);
+        assert_eq!(write(&file).unwrap(), bytes);
     }
 
     /// An OPL write added to an OPL file leaves it an OPL file.
