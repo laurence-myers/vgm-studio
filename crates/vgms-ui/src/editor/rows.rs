@@ -30,11 +30,10 @@ impl RowValue {
     /// edited.
     #[must_use]
     pub fn of(command: VgmCommand) -> Option<Self> {
-        if !edit::is_editable(command) {
-            return None;
-        }
         match command {
-            VgmCommand::Write { target, addr, data } => Some(Self::Write { target, addr, data }),
+            VgmCommand::Write { target, addr, data } if edit::is_editable(command) => {
+                Some(Self::Write { target, addr, data })
+            }
             VgmCommand::Wait(samples) => Some(Self::Wait(samples)),
             _ => None,
         }

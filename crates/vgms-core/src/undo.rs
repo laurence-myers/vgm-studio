@@ -316,12 +316,6 @@ impl SpliceCommands {
             before: None,
         }
     }
-
-    /// The edit this applies.
-    #[must_use]
-    pub const fn edit(&self) -> &crate::vgm::StreamEdit {
-        &self.edit
-    }
 }
 
 impl UndoableCommand<VgmFile> for SpliceCommands {
