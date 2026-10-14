@@ -2202,6 +2202,64 @@ mod tests {
         assert_eq!(file.header.loop_samples(), Some(20_000));
     }
 
+    /// An OPL2 file whose loop stops short: rows 0 write, 1 wait 100,
+    /// 2 write <- loop, 3 wait 200, 4 write <- end, 5 wait 300.
+    fn short_loop() -> VgmFile {
+        let stream: &[u8] = &[
+            0x5A, 0x20, 0x01, 0x61, 100, 0, 0x5A, 0x20, 0x02, 0x61, 200, 0, 0x5A, 0x20, 0x03, 0x61,
+            0x2C, 0x01, 0x66,
+        ];
+        let mut bytes = vec![0u8; 0x100];
+        bytes[..4].copy_from_slice(crate::vgm::io::MAGIC);
+        put_u32(&mut bytes, offset::VERSION, 0x161);
+        put_u32(
+            &mut bytes,
+            offset::DATA_OFFSET,
+            (0x100 - offset::DATA_OFFSET) as u32,
+        );
+        put_u32(&mut bytes, ChipKind::Ym3812.clock_offset(), 3_579_545);
+        put_u32(&mut bytes, offset::TOTAL_SAMPLES, 600);
+        bytes.extend_from_slice(stream);
+        let eof = bytes.len();
+        put_u32(&mut bytes, offset::EOF, (eof - offset::EOF) as u32);
+        let mut file = read("s.vgm", &bytes).unwrap();
+        file.set_loop_rows(Some(2), Some(4));
+        file
+    }
+
+    /// The undo paths taken when the header changed since the edit carry a
+    /// loop that stops short as well as one that runs to the end: point and
+    /// end back on their rows, the loop its own length.
+    #[test]
+    fn undo_after_a_header_change_keeps_a_short_loop() {
+        use crate::undo::{DeleteCommands, SpliceCommands, UndoableCommand};
+
+        let check = |command: &mut dyn UndoableCommand<VgmFile>, what: &str| {
+            let mut file = short_loop();
+            command.apply(&mut file);
+            file.header.set_total_samples(9_999); // Fix Header, say
+            command.revert(&mut file);
+            assert_eq!(file.len(), 6, "{what}");
+            assert_eq!(file.loop_index(), Some(2), "{what}");
+            assert_eq!(file.loop_end_index(), Some(4), "{what}");
+            assert_eq!(file.header.loop_samples(), Some(200), "{what}");
+        };
+        check(
+            &mut SpliceCommands::new("Edit", insert(3, &[&[0x71]], InsertSide::Above)),
+            "a wait inserted inside it",
+        );
+        check(
+            &mut SpliceCommands::new("Edit", insert(0, &[&[0x71]], InsertSide::Above)),
+            "a wait inserted before it",
+        );
+        check(
+            &mut SpliceCommands::new("Edit", replace(3, &[0x61, 0x90, 0x01])),
+            "its wait lengthened",
+        );
+        check(&mut DeleteCommands::new([0, 1]), "rows deleted before it");
+        check(&mut DeleteCommands::new([5]), "a row deleted after it");
+    }
+
     /// A loop point whose own row was deleted slid onto its successor; when
     /// the header changed between the delete and its undo, the loop still
     /// goes back onto the row put back, not the one after it.
