@@ -764,6 +764,38 @@ impl VgmFile {
     ///
     /// [`InsertSide`]: crate::vgm::InsertSide
     pub fn splice(&mut self, edit: &StreamEdit) -> Result<Option<Box<[u8]>>> {
+        self.check_splice(edit)?;
+        let loop_index = self.loop_index();
+        let loop_end = self.loop_end_index();
+
+        let VgmBody::Commands(stream) = &mut self.body else {
+            unreachable!("checked by check_splice");
+        };
+        let (removed, loop_index, loop_end) = match edit {
+            StreamEdit::Replace { index, bytes } => {
+                (Some(stream.replace(*index, bytes)), loop_index, loop_end)
+            }
+            StreamEdit::Insert { at, rows, side } => {
+                stream.insert_rows(*at, rows);
+                let slide = |boundary: usize| {
+                    crate::vgm::edit::slide_boundary(boundary, *at, rows.len(), *side)
+                };
+                (None, loop_index.map(slide), loop_end.map(slide))
+            }
+        };
+        let total = stream.total_samples();
+        self.repatch_header(loop_index, loop_end, total);
+        self.refresh_opl();
+        Ok(removed)
+    }
+
+    /// Whether [`Self::splice`] would take `edit`, without making it -- for a
+    /// caller that must not record an edit the file refuses (an undo step
+    /// cannot report failure).
+    ///
+    /// # Errors
+    /// As [`Self::splice`].
+    pub fn check_splice(&self, edit: &StreamEdit) -> Result<()> {
         let Some(stream) = self.body.stream() else {
             return Err(Error::file("this VGM's commands could not be read"));
         };
@@ -788,28 +820,7 @@ impl VgmFile {
                 }
             }
         }
-        let loop_index = self.loop_index();
-        let loop_end = self.loop_end_index();
-
-        let VgmBody::Commands(stream) = &mut self.body else {
-            unreachable!("checked above");
-        };
-        let (removed, loop_index, loop_end) = match edit {
-            StreamEdit::Replace { index, bytes } => {
-                (Some(stream.replace(*index, bytes)), loop_index, loop_end)
-            }
-            StreamEdit::Insert { at, rows, side } => {
-                stream.insert_rows(*at, rows);
-                let slide = |boundary: usize| {
-                    crate::vgm::edit::slide_boundary(boundary, *at, rows.len(), *side)
-                };
-                (None, loop_index.map(slide), loop_end.map(slide))
-            }
-        };
-        let total = stream.total_samples();
-        self.repatch_header(loop_index, loop_end, total);
-        self.refresh_opl();
-        Ok(removed)
+        Ok(())
     }
 
     /// Undoes a [`Self::splice`]: `removed` is what it returned, and `fields`

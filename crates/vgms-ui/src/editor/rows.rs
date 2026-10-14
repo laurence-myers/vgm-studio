@@ -109,13 +109,7 @@ impl Editor {
         let bytes = value
             .encode()
             .ok_or(crate::strings::APP_STATUS_ROW_VALUE_OUT_OF_RANGE)?;
-        self.vgm_undo.execute(
-            Box::new(SpliceCommands::new(
-                "Edit Instruction",
-                StreamEdit::Replace { index, bytes },
-            )),
-            file,
-        );
+        self.execute_splice("Edit Instruction", StreamEdit::Replace { index, bytes })?;
         // No row moved, but the history steps must line up.
         self.record_vgm_markers(self.markers);
         self.selection.select_only(index);
@@ -164,17 +158,14 @@ impl Editor {
         let bytes = value
             .encode()
             .ok_or(crate::strings::APP_STATUS_ROW_VALUE_OUT_OF_RANGE)?;
-        self.vgm_undo.execute(
-            Box::new(SpliceCommands::new(
-                "Insert Instruction",
-                StreamEdit::Insert {
-                    at,
-                    rows: vec![bytes],
-                    side,
-                },
-            )),
-            file,
-        );
+        self.execute_splice(
+            "Insert Instruction",
+            StreamEdit::Insert {
+                at,
+                rows: vec![bytes],
+                side,
+            },
+        )?;
         let before = self.markers;
         self.markers.after_insert(at, 1, side);
         self.record_vgm_markers(before);
@@ -194,7 +185,7 @@ impl Editor {
         let (at, side) = self.insert_position(InsertSide::Above);
         let file = self
             .vgm
-            .as_mut()
+            .as_ref()
             .ok_or(crate::strings::APP_STATUS_ROWS_VGM_ONLY)?;
         let Some(stream) = file.stream() else {
             return Err(crate::strings::APP_STATUS_ROWS_VGM_ONLY.to_owned());
@@ -204,19 +195,35 @@ impl Editor {
         if count == 0 {
             return Ok(0);
         }
-        self.vgm_undo.execute(
-            Box::new(SpliceCommands::new(
-                "Insert Note Cut-offs",
-                StreamEdit::Insert { at, rows, side },
-            )),
-            file,
-        );
+        self.execute_splice(
+            "Insert Note Cut-offs",
+            StreamEdit::Insert { at, rows, side },
+        )?;
         let before = self.markers;
         self.markers.after_insert(at, count, side);
         self.record_vgm_markers(before);
         self.selection.select_range(at, at + count - 1);
         self.bump_revision();
         Ok(count)
+    }
+
+    /// Makes `edit` one step of the VGM's history -- or, when the file would
+    /// refuse it, nothing at all. An undo step cannot report failure, so the
+    /// file is asked first.
+    fn execute_splice(
+        &mut self,
+        description: &'static str,
+        edit: StreamEdit,
+    ) -> Result<(), String> {
+        let file = self
+            .vgm
+            .as_mut()
+            .ok_or(crate::strings::APP_STATUS_ROWS_VGM_ONLY)?;
+        file.check_splice(&edit)
+            .map_err(|error| error.to_string())?;
+        self.vgm_undo
+            .execute(Box::new(SpliceCommands::new(description, edit)), file);
+        Ok(())
     }
 }
 
@@ -603,5 +610,21 @@ mod tests {
         editor.selection.select_only(0);
         assert_eq!(editor.insert_cut_offs(), Ok(0));
         assert!(!editor.can_undo());
+    }
+
+    /// An edit the file refuses is an error, not an empty step in the history
+    /// reported as done.
+    #[test]
+    fn a_refused_splice_is_an_error_and_no_undo_step() {
+        // The looping fixture ends with a note held, so a cut at its end has
+        // something to key off -- were the row not past the end.
+        let mut editor = loaded(&crate::test_song::looping_vgm());
+        let len = editor.len();
+        let markers = (editor.markers.start(), editor.markers.end());
+        editor.selection.select_only(len + 3);
+        assert!(editor.insert_cut_offs().is_err());
+        assert!(!editor.can_undo());
+        assert_eq!((editor.markers.start(), editor.markers.end()), markers);
+        assert_eq!(editor.len(), len);
     }
 }
