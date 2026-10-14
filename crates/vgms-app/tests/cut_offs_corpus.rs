@@ -19,6 +19,19 @@ use vgms_core::vgm::{ChipKind, InsertSide, StreamEdit, VgmFile};
 
 /// Files sampled per chip.
 const SAMPLE: usize = 400;
+/// Semicolon-separated paths to check instead of the sample.
+const FILES_ENV: &str = "VGMSTUDIO_CUT_OFFS_FILES";
+
+/// The loop's length as the stream has it: from the loop point to the
+/// deliberately short end, or to the end of the song.
+fn loop_span(file: &VgmFile) -> Option<u64> {
+    let stream = file.stream()?;
+    let start = file.loop_index()?;
+    let end = file
+        .loop_end_index()
+        .map_or(0, |end| stream.samples_from(end));
+    Some(stream.samples_from(start) - end)
+}
 
 /// Cuts `file` at row `at` and checks the result. `None` when nothing was
 /// sounding there; otherwise what went wrong, if anything.
@@ -65,7 +78,12 @@ fn check_cut(file: &VgmFile, at: usize) -> Option<Result<(), String>> {
         }
         if reread.header.loop_samples() != file.header.loop_samples() && file.loop_index().is_some()
         {
-            return Err("the loop's length moved".to_owned());
+            return Err(format!(
+                "the loop's length moved: the header said {:?}, its stream {:?}, now {:?}",
+                file.header.loop_samples(),
+                loop_span(file),
+                reread.header.loop_samples()
+            ));
         }
         if let Some(set) = extract_vgm(&reread, ExtractOptions::default())
             && let Some(note) = set
@@ -97,17 +115,36 @@ fn a_cut_off_at_the_loop_and_the_end_of_real_rips() {
         );
         return;
     };
-    let index = ChipIndex::open_or_build(&root, &corpus::cache_path(&root));
     let mut failures = Vec::new();
 
-    for chip in [ChipKind::Ym3812, ChipKind::Ymf262] {
+    // Named files instead of the sample, to look again at what failed.
+    let named: Vec<std::path::PathBuf> = std::env::var(FILES_ENV)
+        .map(|list| list.split(';').map(std::path::PathBuf::from).collect())
+        .unwrap_or_default();
+    let batches: Vec<(&str, Vec<std::path::PathBuf>)> = if named.is_empty() {
+        let index = ChipIndex::open_or_build(&root, &corpus::cache_path(&root));
+        [ChipKind::Ym3812, ChipKind::Ymf262]
+            .into_iter()
+            .map(|chip| {
+                let paths = index
+                    .sample(chip, SAMPLE)
+                    .into_iter()
+                    .map(|relative| root.join(relative))
+                    .collect();
+                (chip.name(), paths)
+            })
+            .collect()
+    } else {
+        vec![(FILES_ENV, named)]
+    };
+
+    for (label, paths) in batches {
         let (mut files, mut cuts, mut writes, mut silent) = (0usize, 0usize, 0usize, 0usize);
-        for relative in index.sample(chip, SAMPLE) {
-            let path = root.join(&relative);
+        for path in paths {
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
-            let name = relative
+            let name = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
@@ -133,8 +170,7 @@ fn a_cut_off_at_the_loop_and_the_end_of_real_rips() {
             }
         }
         println!(
-            "{}: {files} files, {cuts} cuts ({writes} key-off writes), {silent} places nothing sounded",
-            chip.name()
+            "{label}: {files} files, {cuts} cuts ({writes} key-off writes), {silent} places nothing sounded"
         );
     }
 

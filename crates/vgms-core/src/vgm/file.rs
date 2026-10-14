@@ -767,6 +767,16 @@ impl VgmFile {
         self.check_splice(edit)?;
         let loop_index = self.loop_index();
         let loop_end = self.loop_end_index();
+        // The header's own claims, and the stream's time they stand for, so
+        // the edit can move them by its own time and correct nothing else.
+        let declared_total = self.header.total_samples();
+        let declared_loop = self.header.loop_samples();
+        let (total_before, span_before) = self.stream().map_or((0, None), |stream| {
+            (
+                stream.total_samples(),
+                loop_span(stream, loop_index, loop_end),
+            )
+        });
 
         let VgmBody::Commands(stream) = &mut self.body else {
             unreachable!("checked by check_splice");
@@ -784,7 +794,27 @@ impl VgmFile {
             }
         };
         let total = stream.total_samples();
+        let span_after = loop_span(stream, loop_index, loop_end);
         self.repatch_header(loop_index, loop_end, total);
+        // The lengths move by what the edit changed, from what the header
+        // said: a header a sample off its stream stays as its writer left it
+        // (correcting it is Fix Header's job), and a write -- no time at all
+        // -- leaves both alone.
+        let moved = |declared: u32, before: u64, after: u64| {
+            let moved = i128::from(declared) + i128::from(after) - i128::from(before);
+            u32::try_from(moved.max(0)).unwrap_or(u32::MAX)
+        };
+        self.header
+            .set_total_samples(moved(declared_total, total_before, total));
+        if let (Some(declared), Some(before), Some(after), Some(at)) = (
+            declared_loop,
+            span_before,
+            span_after,
+            self.header.loop_offset(),
+        ) {
+            self.header
+                .set_loop(Some(at), moved(declared, before, after));
+        }
         self.refresh_opl();
         Ok(removed)
     }
@@ -1143,6 +1173,14 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// The time a loop spans in `stream`: from `start` to the deliberately short
+/// `end`, or to the end of the song. `None` without a loop.
+fn loop_span(stream: &VgmStream, start: Option<usize>, end: Option<usize>) -> Option<u64> {
+    let start = start?;
+    let tail = end.map_or(0, |end| stream.samples_from(end));
+    Some(stream.samples_from(start).saturating_sub(tail))
 }
 
 #[cfg(test)]
@@ -1817,6 +1855,43 @@ mod tests {
             undo.redo(&mut file);
             assert_eq!(write(&file).unwrap(), edited, "redo of {edit:?}");
         }
+    }
+
+    /// A header whose lengths are a sample off its stream (a rounding writer;
+    /// two such rips are in the corpus) keeps its own claims: a splice moves
+    /// them by the time it adds or takes away, and corrects nothing else --
+    /// that is Fix Header's job.
+    #[test]
+    fn a_splice_moves_the_headers_lengths_by_its_own_time_only() {
+        let mut bytes = trimmable();
+        put_u32(&mut bytes, offset::TOTAL_SAMPLES, 29_999);
+        put_u32(&mut bytes, offset::LOOP_NUM_SAMPLES, 19_999);
+        let file = read("t.vgm", &bytes).unwrap();
+        assert_eq!(
+            file.loop_end_index(),
+            None,
+            "short of the stream, but on no row"
+        );
+
+        // A write takes no time: neither length moves.
+        let mut written = file.clone();
+        written
+            .splice(&insert(3, &[&[0x52, 0x28, 0x01]], InsertSide::Above))
+            .unwrap();
+        assert_eq!(written.header.total_samples(), 29_999);
+        assert_eq!(written.header.loop_samples(), Some(19_999));
+
+        // A wait inside the loop moves both by what it changed.
+        let mut waited = file.clone();
+        waited.splice(&replace(3, &[0x61, 0x30, 0x75])).unwrap(); // +10000
+        assert_eq!(waited.header.total_samples(), 39_999);
+        assert_eq!(waited.header.loop_samples(), Some(29_999));
+
+        // Before the loop: the song's length only.
+        let mut intro = file;
+        intro.splice(&replace(1, &[0x70])).unwrap(); // 10000 -> 1
+        assert_eq!(intro.header.total_samples(), 20_000);
+        assert_eq!(intro.header.loop_samples(), Some(19_999));
     }
 
     /// Undo puts back what the splice moved -- the loop and the length -- and

@@ -369,7 +369,7 @@ mod tests {
         let mut editor = loaded(&crate::test_song::instruments_vgm());
         let file = editor.vgm().unwrap();
         // The fixture's header leaves its length at zero; the stream knows.
-        let before = u32::try_from(file.stream().unwrap().total_samples()).unwrap();
+        let before = file.stream().unwrap().total_samples();
         let wait = (0..file.len())
             .find(|&index| file.stream().unwrap().get(index) == Some(VgmCommand::Wait(8820)))
             .unwrap();
@@ -391,7 +391,12 @@ mod tests {
 
         assert_eq!(editor.edit_row(wait, RowValue::Wait(10)), Ok(true));
         let file = editor.vgm().unwrap();
-        assert_eq!(file.header.total_samples(), before - 8810);
+        assert_eq!(file.stream().unwrap().total_samples(), before - 8810);
+        assert_eq!(
+            file.header.total_samples(),
+            0,
+            "the header's own claim, moved by the edit (and held at zero), not corrected"
+        );
         assert_eq!(file.stream().unwrap().raw_command(wait), Some(&[0x79][..]));
     }
 
