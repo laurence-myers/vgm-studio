@@ -122,6 +122,38 @@ fn double_clicking_a_row_edits_it_whatever_the_modifiers() {
     }
 }
 
+/// Enter held down repeats: the repeats that follow the press that opened
+/// the dialog must not OK it before anything is typed.
+#[test]
+fn a_held_enter_does_not_ok_the_dialog_it_opened() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    harness.state_mut().editor.selection.select_only(0);
+    // Down, and held: egui marks each later press of a key still down as a
+    // repeat, as the OS's auto-repeat arrives.
+    let enter = |pressed| egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    harness.input_mut().events.push(enter(true));
+    harness.run();
+    assert!(
+        harness.state().dialogs.instruction.is_some(),
+        "Enter opens it"
+    );
+    harness.input_mut().events.push(enter(true));
+    harness.run();
+    assert!(
+        harness.state().dialogs.instruction.is_some(),
+        "{}",
+        harness.state().status
+    );
+    harness.input_mut().events.push(enter(false));
+    harness.run();
+}
+
 #[test]
 fn enter_in_a_field_is_ok() {
     let mut harness = editing_row_0();

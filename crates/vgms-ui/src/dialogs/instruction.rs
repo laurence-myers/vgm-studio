@@ -285,7 +285,21 @@ impl InstructionDialog {
                 ui.colored_label(color, text);
             }
         });
-        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        // A fresh press only: the repeats of an Enter held down since it
+        // opened the dialog must not OK it before anything is typed.
+        let enter = ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
         enter && fields.iter().any(egui::Response::has_focus)
     }
 }
