@@ -1,12 +1,26 @@
 //! Edit Instruction: one row's chip, register and value, or a wait's length.
-//! Modal; OK applies the change (undoably) and closes.
+//! Insert Instruction: the same form, empty, for a new write. Modal; OK
+//! applies the change (undoably) and closes.
 
-use vgms_core::vgm::ChipTarget;
 use vgms_core::vgm::edit::MAX_WAIT;
+use vgms_core::vgm::{ChipTarget, InsertSide};
 
 use crate::action::{Action, EditAction};
 use crate::editor::RowValue;
 use crate::theme::Palette;
+
+/// The lines the preview is held at: a register name and up to eight fields
+/// (the OPL's `0xBD`, the most a documented register has).
+const PREVIEW_LINES: f32 = 9.0;
+
+/// Which row the dialog acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Changing row `index`.
+    Edit { index: usize },
+    /// Adding a row at `at`, joining the row on `side`.
+    Insert { at: usize, side: InsertSide },
+}
 
 /// What the dialog is filling in.
 #[derive(Debug)]
@@ -25,7 +39,7 @@ enum Form {
 
 #[derive(Debug)]
 pub struct InstructionDialog {
-    index: usize,
+    mode: Mode,
     form: Form,
     /// The first field takes the keyboard on the first frame, so a value can
     /// be typed straight after Enter opened the dialog.
@@ -58,10 +72,35 @@ impl InstructionDialog {
             },
         };
         Self {
-            index,
+            mode: Mode::Edit { index },
             form,
             focus_pending: true,
         }
+    }
+
+    /// The dialog for a new write at `at`, on `side`, to one of `targets`
+    /// (not empty: the app offers Insert only when there is a chip to write).
+    #[must_use]
+    pub fn insert(at: usize, side: InsertSide, targets: Vec<ChipTarget>) -> Self {
+        debug_assert!(!targets.is_empty(), "a write needs a chip");
+        Self {
+            mode: Mode::Insert { at, side },
+            form: Form::Write {
+                targets,
+                target: 0,
+                register: String::new(),
+                value: String::new(),
+            },
+            focus_pending: true,
+        }
+    }
+
+    /// Whether nothing has been typed into a new row yet: no complaint is
+    /// shown about fields the user has not reached.
+    fn untouched(&self) -> bool {
+        matches!(self.mode, Mode::Insert { .. })
+            && matches!(&self.form, Form::Write { register, value, .. }
+                if register.trim().is_empty() && value.trim().is_empty())
     }
 
     /// What the fields say, or why they say nothing usable.
@@ -102,7 +141,10 @@ impl InstructionDialog {
         actions: &mut Vec<Action>,
     ) -> bool {
         let footer = super::Footer::new(palette, "OK");
-        let title = format!("Edit Instruction {:#06X}", self.index);
+        let title = match self.mode {
+            Mode::Edit { index } => format!("Edit Instruction {index:#06X}"),
+            Mode::Insert { at, .. } => format!("Insert Instruction at {at:#06X}"),
+        };
         let mut submitted = false;
         let open = super::dialog_modal(
             ctx,
@@ -117,9 +159,11 @@ impl InstructionDialog {
         if (footer.primary_clicked() || submitted)
             && let Ok(value) = self.parsed()
         {
-            actions.push(Action::Edit(EditAction::EditInstructionSubmitted {
-                index: self.index,
-                value,
+            actions.push(Action::Edit(match self.mode {
+                Mode::Edit { index } => EditAction::EditInstructionSubmitted { index, value },
+                Mode::Insert { at, side } => {
+                    EditAction::InsertInstructionSubmitted { at, side, value }
+                }
             }));
             return false;
         }
@@ -176,16 +220,23 @@ impl InstructionDialog {
             first.request_focus();
         }
         ui.add_space(6.0);
-        match self.parsed() {
-            Ok(value) => {
-                for line in preview(value) {
-                    ui.colored_label(palette.muted, line);
+        // Held at the height of the longest register's description, so the
+        // dialog does not jump about as a register is typed.
+        let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+        ui.vertical(|ui| {
+            ui.set_min_height(line * PREVIEW_LINES);
+            match self.parsed() {
+                Ok(value) => {
+                    for line in preview(value) {
+                        ui.colored_label(palette.muted, line);
+                    }
+                }
+                Err(_) if self.untouched() => {}
+                Err(why) => {
+                    ui.colored_label(palette.meter_high, why);
                 }
             }
-            Err(why) => {
-                ui.colored_label(palette.meter_high, why);
-            }
-        }
+        });
         let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
         enter && fields.iter().any(egui::Response::has_focus)
     }
@@ -284,6 +335,34 @@ mod tests {
             panic!("a write");
         };
         assert_eq!(targets[*target], OPL2);
+    }
+
+    /// The preview's fixed height holds every register an OPL row can name.
+    #[test]
+    fn every_opl_register_fits_the_preview() {
+        for (kind, port) in [
+            (ChipKind::Ym3812, 0),
+            (ChipKind::Ymf262, 0),
+            (ChipKind::Ymf262, 1),
+        ] {
+            for addr in 0..=0xFF {
+                let target = ChipTarget {
+                    kind,
+                    instance: 0,
+                    port,
+                };
+                let lines = preview(RowValue::Write {
+                    target,
+                    addr,
+                    data: 0,
+                });
+                assert!(
+                    lines.len() as f32 <= PREVIEW_LINES,
+                    "{} {addr:#04X}: {lines:?}",
+                    target.label()
+                );
+            }
+        }
     }
 
     #[test]

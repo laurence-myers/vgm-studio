@@ -239,6 +239,7 @@ impl VgmStudioApp {
             }),
             is_opl: self.editor.is_opl(),
             can_edit_row: self.editor.editable_row().is_ok(),
+            can_insert_row: !self.editor.row_targets().is_empty(),
             // Shown for an empty editor too, so the File menu looks as it always
             // has with nothing loaded; the click is gated by require_renderable.
             can_render: self.editor.capabilities().renderable || !self.editor.has_document(),

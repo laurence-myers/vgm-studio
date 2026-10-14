@@ -2,6 +2,7 @@
 
 use egui::{Key, KeyboardShortcut, Modifiers};
 use vgms_core::SongFileType;
+use vgms_core::vgm::InsertSide;
 
 use crate::action::{
     Action, EditAction, FileAction, LoopAction, PackAction, SettingsAction, UiAction,
@@ -45,6 +46,10 @@ pub const SET_LOOP_START: KeyboardShortcut =
 pub const SET_LOOP_END: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::NONE, Key::CloseBracket);
 pub const EDIT_INSTRUCTION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Enter);
+pub const INSERT_ABOVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::Insert);
+/// Alt, not Shift: egui-winit turns Shift+Insert into a Paste on Windows and
+/// never reports the key.
+pub const INSERT_BELOW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Insert);
 
 // Pack mode's own keys.
 pub const MOVE_TRACK_UP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowUp);
@@ -79,6 +84,8 @@ pub const ALL_SHORTCUTS: &[KeyboardShortcut] = &[
     SET_LOOP_START,
     SET_LOOP_END,
     EDIT_INSTRUCTION,
+    INSERT_ABOVE,
+    INSERT_BELOW,
     MOVE_TRACK_UP,
     MOVE_TRACK_DOWN,
 ];
@@ -141,6 +148,8 @@ pub struct MenuState {
     /// Whether Edit Instruction has a row to act on: one selected row of a
     /// VGM, a wait or a write this app can spell.
     pub can_edit_row: bool,
+    /// Whether a row can be added: a VGM with an OPL2 or OPL3 of its own.
+    pub can_insert_row: bool,
     /// Whether the loaded song is an OPL one -- a DRO, or a VGM whose chips are
     /// an OPL set. The Instruments item reads operator registers, which only
     /// those have.
@@ -415,6 +424,23 @@ pub fn bar(ui: &mut egui::Ui, palette: &Palette, state: &MenuState, actions: &mu
                 )
             {
                 actions.push(Action::Edit(EditAction::OpenEditInstruction));
+            }
+            let can_insert = editor && state.can_insert_row;
+            for (label, shortcut, side) in [
+                (
+                    "Insert Instruction Above...",
+                    &INSERT_ABOVE,
+                    InsertSide::Above,
+                ),
+                (
+                    "Insert Instruction Below...",
+                    &INSERT_BELOW,
+                    InsertSide::Below,
+                ),
+            ] {
+                if is_vgm && enabled_item(ui, can_insert, label, Some(shortcut)) {
+                    actions.push(Action::Edit(EditAction::OpenInsertInstruction { side }));
+                }
             }
             // The Del key is handled as a plain key, not a shortcut; the hint
             // matches the label "&Delete Instruction(s)\tDEL".

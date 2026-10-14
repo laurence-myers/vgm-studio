@@ -164,6 +164,14 @@ const SECTIONS: &[Section] = &[
                 "Edit the selected row: a wait, or an OPL2/OPL3 write (VGM only)",
             ),
             (
+                Keys::Bound(&[menus::INSERT_ABOVE]),
+                "Insert an OPL2/OPL3 write above the selection (VGM only)",
+            ),
+            (
+                Keys::Bound(&[menus::INSERT_BELOW]),
+                "Insert one below the selection",
+            ),
+            (
                 Keys::Bound(&[menus::SET_LOOP_START]),
                 "Set the loop start at the selected row",
             ),

@@ -46,6 +46,9 @@ impl VgmStudioApp {
                 self.find_register(&query, backwards);
             }
             EditAction::GotoSubmitted(text) => self.goto_submitted(&text),
+            EditAction::InsertInstructionSubmitted { at, side, value } => {
+                self.on_insert_instruction(at, side, value);
+            }
             EditAction::OpenDroInfo => self.on_open_dro_info(),
             EditAction::OpenEditInstruction => self.on_open_edit_instruction(),
             EditAction::OpenEditTag => self.on_open_edit_tag(),
@@ -55,6 +58,7 @@ impl VgmStudioApp {
                     self.dialogs.goto = Some(GotoDialog::new());
                 }
             }
+            EditAction::OpenInsertInstruction { side } => self.on_open_insert_instruction(side),
             EditAction::OpenInstruments {
                 merge_modulator_level,
             } => self.on_open_instruments(merge_modulator_level),
@@ -154,6 +158,41 @@ impl VgmStudioApp {
                 self.push_loop_config();
             }
             Ok(false) => self.status = crate::strings::APP_STATUS_ROW_UNCHANGED.to_owned(),
+            Err(message) => self.status = message,
+        }
+    }
+
+    fn on_open_insert_instruction(&mut self, side: vgms_core::vgm::InsertSide) {
+        if !self.require_document() {
+            return;
+        }
+        if self.editor.vgm().is_none() {
+            self.status = crate::strings::APP_STATUS_ROWS_VGM_ONLY.to_owned();
+            return;
+        }
+        let targets = self.editor.row_targets();
+        if targets.is_empty() {
+            self.status = crate::strings::APP_STATUS_NO_WRITABLE_CHIP.to_owned();
+            return;
+        }
+        let (at, side) = self.editor.insert_position(side);
+        self.dialogs.instruction = Some(InstructionDialog::insert(at, side, targets));
+    }
+
+    fn on_insert_instruction(
+        &mut self,
+        at: usize,
+        side: vgms_core::vgm::InsertSide,
+        value: crate::editor::RowValue,
+    ) {
+        match self.editor.insert_row(at, side, value) {
+            Ok(()) => {
+                self.status = crate::strings::APP_STATUS_ROW_INSERTED.to_owned();
+                self.scroll_to = Some(table::ScrollTo::centered(at));
+                self.after_edit();
+                // The rows the loop is armed by have moved.
+                self.push_loop_config();
+            }
             Err(message) => self.status = message,
         }
     }

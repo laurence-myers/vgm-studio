@@ -1217,6 +1217,11 @@ impl VgmStudioApp {
             if input.consume_shortcut(&menus::GOTO) {
                 actions.push(Action::Edit(EditAction::OpenGoto));
             }
+            if input.consume_shortcut(&menus::INSERT_BELOW) {
+                actions.push(Action::Edit(EditAction::OpenInsertInstruction {
+                    side: vgms_core::vgm::InsertSide::Below,
+                }));
+            }
             if input.consume_shortcut(&menus::FIND_REGISTER) {
                 actions.push(Action::Edit(EditAction::OpenFindRegister));
             }
@@ -1249,6 +1254,12 @@ impl VgmStudioApp {
             }
             if input.key_pressed(menus::EDIT_INSTRUCTION.logical_key) {
                 actions.push(Action::Edit(EditAction::OpenEditInstruction));
+            }
+            // Alt+Insert, its "below" twin, is consumed with the shortcuts.
+            if input.key_pressed(menus::INSERT_ABOVE.logical_key) {
+                actions.push(Action::Edit(EditAction::OpenInsertInstruction {
+                    side: vgms_core::vgm::InsertSide::Above,
+                }));
             }
             if input.key_pressed(menus::PLAY_STOP.logical_key) {
                 actions.push(Action::Playback(PlaybackAction::TogglePlayback));

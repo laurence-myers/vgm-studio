@@ -176,3 +176,118 @@ fn the_menu_item_waits_for_one_editable_row() {
     harness.run();
     assert!(harness.state().dialogs.instruction.is_some());
 }
+
+// -- Insert Instruction -------------------------------------------------------
+
+/// The raw bytes of row `index`.
+fn row_bytes(harness: &Harness<'static, VgmStudioApp>, index: usize) -> Vec<u8> {
+    harness
+        .state()
+        .editor
+        .vgm()
+        .unwrap()
+        .stream()
+        .unwrap()
+        .raw_command(index)
+        .unwrap()
+        .to_vec()
+}
+
+/// Types a register and a value into an open Insert Instruction, and OKs it.
+fn fill_in(harness: &mut Harness<'static, VgmStudioApp>, register: &str, value: &str) {
+    assert!(harness.state().dialogs.instruction.is_some());
+    retype(harness, 0, register);
+    retype(harness, 1, value);
+    harness.get_by_label("OK").click();
+    harness.run();
+}
+
+#[test]
+fn insert_adds_a_write_above_the_selection() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    let len = harness.state().editor.len();
+    let old_row_3 = row_bytes(&harness, 3);
+    harness.state_mut().editor.selection.select_only(3);
+    harness.key_press(Key::Insert);
+    harness.run();
+    fill_in(&mut harness, "bd", "0");
+
+    assert_eq!(harness.state().editor.len(), len + 1,);
+    assert_eq!(row_bytes(&harness, 3), [0x5E, 0xBD, 0x00]);
+    assert_eq!(row_bytes(&harness, 4), old_row_3);
+    assert_eq!(harness.state().editor.selection.first(), Some(3));
+    assert_eq!(
+        harness.state().status,
+        crate::strings::APP_STATUS_ROW_INSERTED
+    );
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(
+        harness.state().editor.save_bytes().unwrap(),
+        instruments_vgm_bytes()
+    );
+}
+
+#[test]
+fn alt_insert_adds_one_below_it() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    harness.state_mut().editor.selection.select_only(3);
+    harness.key_press_modifiers(Modifiers::ALT, Key::Insert);
+    harness.run();
+    fill_in(&mut harness, "BD", "20");
+    assert_eq!(row_bytes(&harness, 4), [0x5E, 0xBD, 0x20]);
+    assert_eq!(harness.state().editor.selection.first(), Some(4));
+}
+
+#[test]
+fn with_nothing_selected_a_row_goes_at_the_end() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    let len = harness.state().editor.len();
+    harness.state_mut().editor.selection.clear();
+    harness.key_press(Key::Insert);
+    harness.run();
+    fill_in(&mut harness, "B0", "0");
+    assert_eq!(row_bytes(&harness, len), [0x5E, 0xB0, 0x00]);
+}
+
+#[test]
+fn the_second_port_of_an_opl3_can_be_chosen() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    harness.state_mut().editor.selection.select_only(0);
+    harness.key_press(Key::Insert);
+    harness.run();
+    // The dialog's drop-down, not the status bar's sample rate.
+    harness
+        .get_by(|node| node.role() == Role::ComboBox && node.value().as_deref() == Some("YMF262"))
+        .click();
+    harness.run();
+    harness.get_by_label("YMF262 p1").click();
+    harness.run();
+    fill_in(&mut harness, "4", "0");
+    assert_eq!(row_bytes(&harness, 0), [0x5F, 0x04, 0x00]);
+}
+
+#[test]
+fn a_vgm_without_an_opl_has_nothing_to_insert() {
+    let (mut harness, _handles) = build(Some(other_chip_vgm_file()), false, false);
+    harness.key_press(Key::Insert);
+    harness.run();
+    assert!(harness.state().dialogs.instruction.is_none());
+    assert_eq!(
+        harness.state().status,
+        crate::strings::APP_STATUS_NO_WRITABLE_CHIP
+    );
+}
+
+#[test]
+fn a_dro_has_nothing_to_insert() {
+    let (mut harness, _handles) = harness_with_song(&tone_song());
+    harness.key_press(Key::Insert);
+    harness.run();
+    assert!(harness.state().dialogs.instruction.is_none());
+    assert_eq!(
+        harness.state().status,
+        crate::strings::APP_STATUS_ROWS_VGM_ONLY
+    );
+}

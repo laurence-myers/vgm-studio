@@ -1,4 +1,5 @@
-//! Changing one row: Edit > Edit Instruction.
+//! Changing one row, and adding one: Edit > Edit Instruction and Insert
+//! Instruction.
 //!
 //! VGM documents only. A DRO spells its registers through a codemap (v2) or
 //! its own escapes (v1), and the owner ruled it out. What a row may hold, and
@@ -7,7 +8,7 @@
 
 use vgms_core::undo::SpliceCommands;
 use vgms_core::vgm::edit::{self, StreamEdit};
-use vgms_core::vgm::{ChipTarget, VgmCommand};
+use vgms_core::vgm::{ChipTarget, InsertSide, VgmCommand};
 
 use super::Editor;
 
@@ -118,6 +119,64 @@ impl Editor {
         self.selection.select_only(index);
         self.bump_revision();
         Ok(true)
+    }
+
+    /// Where Insert Instruction puts a row asked for on `side` of the
+    /// selection: above its first row, or below its last. With nothing
+    /// selected, the end of the song, whichever side was asked for.
+    #[must_use]
+    pub fn insert_position(&self, side: InsertSide) -> (usize, InsertSide) {
+        match (side, self.selection.first(), self.selection.last()) {
+            (InsertSide::Above, Some(first), _) => (first, InsertSide::Above),
+            (InsertSide::Below, _, Some(last)) => (last + 1, InsertSide::Below),
+            _ => (self.len(), InsertSide::Below),
+        }
+    }
+
+    /// Inserts a write of `value` at `at`, joining the row on `side` of it
+    /// (see `vgms_core::vgm::edit`), undoably ("Insert Instruction"), and
+    /// selects it.
+    ///
+    /// # Errors
+    /// If no VGM is loaded, `at` is past the end, `value` is a wait, or its
+    /// chip is not one the file declares.
+    pub fn insert_row(
+        &mut self,
+        at: usize,
+        side: InsertSide,
+        value: RowValue,
+    ) -> Result<(), String> {
+        let RowValue::Write { target, .. } = value else {
+            return Err(crate::strings::APP_STATUS_INSERT_WRITES_ONLY.to_owned());
+        };
+        if !self.row_targets().contains(&target) {
+            return Err(crate::strings::APP_STATUS_NO_WRITABLE_CHIP.to_owned());
+        }
+        let file = self
+            .vgm
+            .as_mut()
+            .ok_or(crate::strings::APP_STATUS_ROWS_VGM_ONLY)?;
+        if at > file.len() {
+            return Err(crate::strings::APP_STATUS_ROW_NOT_EDITABLE.to_owned());
+        }
+        let bytes = value
+            .encode()
+            .ok_or(crate::strings::APP_STATUS_ROW_VALUE_OUT_OF_RANGE)?;
+        self.vgm_undo.execute(
+            Box::new(SpliceCommands::new(
+                "Insert Instruction",
+                StreamEdit::Insert {
+                    at,
+                    rows: vec![bytes],
+                    side,
+                },
+            )),
+            file,
+        );
+        self.markers.after_insert(at, 1, side);
+        self.selection.select_only(at);
+        self.bump_revision();
+        Ok(())
     }
 }
 
@@ -278,5 +337,99 @@ mod tests {
         let file = editor.vgm().unwrap();
         assert_eq!(file.header.total_samples(), before - 8810);
         assert_eq!(file.stream().unwrap().raw_command(wait), Some(&[0x79][..]));
+    }
+
+    #[test]
+    fn a_row_goes_above_the_first_selected_or_below_the_last() {
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        let len = editor.len();
+        assert_eq!(
+            editor.insert_position(InsertSide::Above),
+            (len, InsertSide::Below),
+            "nothing selected: the end"
+        );
+        editor.selection.select_range(3, 5);
+        assert_eq!(
+            editor.insert_position(InsertSide::Above),
+            (3, InsertSide::Above)
+        );
+        assert_eq!(
+            editor.insert_position(InsertSide::Below),
+            (6, InsertSide::Below)
+        );
+    }
+
+    #[test]
+    fn an_inserted_write_is_selected_and_undoes_exactly() {
+        let original = crate::test_song::instruments_vgm_bytes();
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        let len = editor.len();
+        let write = RowValue::Write {
+            target: ymf262(0),
+            addr: 0xB0,
+            data: 0x00,
+        };
+        editor.insert_row(2, InsertSide::Above, write).unwrap();
+        assert_eq!(editor.len(), len + 1);
+        assert_eq!(editor.selection.first(), Some(2));
+        assert_eq!(
+            editor.vgm().unwrap().stream().unwrap().raw_command(2),
+            Some(&[0x5E, 0xB0, 0x00][..])
+        );
+        assert_eq!(editor.undo_description(), Some("Insert Instruction"));
+        editor.undo();
+        assert_eq!(editor.save_bytes().unwrap(), original);
+    }
+
+    #[test]
+    fn only_a_write_to_the_files_own_chip_is_inserted() {
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        assert!(
+            editor
+                .insert_row(0, InsertSide::Above, RowValue::Wait(1))
+                .is_err()
+        );
+        let opl2 = RowValue::Write {
+            target: ChipTarget {
+                kind: ChipKind::Ym3812,
+                instance: 0,
+                port: 0,
+            },
+            addr: 0xB0,
+            data: 0,
+        };
+        assert!(editor.insert_row(0, InsertSide::Above, opl2).is_err());
+        assert!(!editor.can_undo());
+    }
+
+    /// The loop markers move with the rows, by the file's own rule.
+    #[test]
+    fn an_insert_moves_the_loop_markers() {
+        let mut file = crate::test_song::looping_vgm();
+        // Row 5 follows a wait: a loop end the file can tell from row 4 (a
+        // short end is stored in samples, so it lands on the first row of its
+        // instant).
+        file.set_loop_rows(Some(3), Some(5));
+        let mut editor = loaded(&file);
+        assert_eq!((editor.markers.start(), editor.markers.end()), (3, 5));
+        let write = RowValue::Write {
+            target: ChipTarget {
+                kind: ChipKind::Ym3812,
+                instance: 0,
+                port: 0,
+            },
+            addr: 0xBD,
+            data: 0,
+        };
+        let stored = |editor: &Editor| {
+            let file = editor.vgm().unwrap();
+            (file.loop_index(), file.loop_end_index())
+        };
+        editor.insert_row(3, InsertSide::Above, write).unwrap();
+        assert_eq!((editor.markers.start(), editor.markers.end()), (3, 6));
+        assert_eq!(stored(&editor), (Some(3), Some(6)));
+        editor.insert_row(3, InsertSide::Below, write).unwrap();
+        assert_eq!((editor.markers.start(), editor.markers.end()), (4, 7));
+        assert_eq!(stored(&editor), (Some(4), Some(7)));
     }
 }

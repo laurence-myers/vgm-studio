@@ -99,12 +99,23 @@ pub enum EditAction {
         backwards: bool,
     },
     GotoSubmitted(String),
+    /// Add `value` as a new row at `at`, joining the row on `side` (the
+    /// Insert Instruction dialog's OK).
+    InsertInstructionSubmitted {
+        at: usize,
+        side: vgms_core::vgm::InsertSide,
+        value: crate::editor::RowValue,
+    },
     OpenDroInfo,
     /// Open Edit Instruction on the selected row.
     OpenEditInstruction,
     OpenEditTag,
     OpenFindRegister,
     OpenGoto,
+    /// Open Insert Instruction, for a row on `side` of the selection.
+    OpenInsertInstruction {
+        side: vgms_core::vgm::InsertSide,
+    },
     /// Open the Instruments dialog on the patches the OPL song plays.
     /// `merge_modulator_level` is how the extractor is asked to tell them
     /// apart; the dialog re-emits this to reopen itself on the other answer.

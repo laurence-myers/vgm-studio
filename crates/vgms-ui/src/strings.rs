@@ -98,6 +98,10 @@ pub(crate) const APP_STATUS_ROW_NOT_EDITABLE: &str =
 pub(crate) const APP_STATUS_ROW_VALUE_OUT_OF_RANGE: &str = "That value does not fit the row.";
 pub(crate) const APP_STATUS_ROW_UNCHANGED: &str = "The row already holds that.";
 pub(crate) const APP_STATUS_ROW_EDITED: &str = "Instruction edited. Remember to save.";
+pub(crate) const APP_STATUS_ROW_INSERTED: &str = "Instruction inserted. Remember to save.";
+pub(crate) const APP_STATUS_NO_WRITABLE_CHIP: &str =
+    "Rows can be added for this VGM's own OPL2 or OPL3 only.";
+pub(crate) const APP_STATUS_INSERT_WRITES_ONLY: &str = "Only a register write can be inserted.";
 pub(crate) const APP_STATUS_NOTHING_TO_OPTIMIZE: &str = "Nothing to optimize";
 pub(crate) const APP_STATUS_LOOP_RESET: &str = "Loop markers reset to the whole song.";
 pub(crate) const APP_STATUS_LOOP_SEARCH_CANCELLED: &str = "Loop search cancelled.";
