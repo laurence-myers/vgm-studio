@@ -294,17 +294,26 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
 /// header fields it moved, so undo restores both exactly.
 ///
 /// A delta, like [`DeleteCommands`], not a copy of the file like
-/// [`ReplaceVgm`]: an edit of one row must not cost a copy of the song. And
-/// like `DeleteCommands` it restores only the header fields it moved, so an
-/// undo does not take back a metadata change made since.
+/// [`ReplaceVgm`]: an edit of one row must not cost a copy of the song. It
+/// touches only the header fields it moved, and puts them back verbatim only
+/// while they still hold what it left: an undo takes back no metadata change
+/// made since (see [`VgmFile::unsplice`]).
 #[derive(Debug)]
 pub struct SpliceCommands {
     description: &'static str,
     edit: crate::vgm::StreamEdit,
-    /// What the splice took out, and the header's stream fields before it.
-    /// Captured on `apply`; `None` while not applied, or when the splice was
-    /// refused.
-    before: Option<(Option<Box<[u8]>>, crate::vgm::header::StreamFields)>,
+    /// What the splice took out, and the header's stream fields before and
+    /// after it. Captured on `apply`; `None` while not applied, or when the
+    /// splice was refused.
+    before: Option<Spliced>,
+}
+
+/// What [`SpliceCommands`] needs to undo itself.
+#[derive(Debug)]
+struct Spliced {
+    removed: Option<Box<[u8]>>,
+    before: crate::vgm::header::StreamFields,
+    after: crate::vgm::header::StreamFields,
 }
 
 impl SpliceCommands {
@@ -324,9 +333,13 @@ impl UndoableCommand<VgmFile> for SpliceCommands {
     }
 
     fn apply(&mut self, file: &mut VgmFile) {
-        let fields = file.header.stream_fields();
+        let before = file.header.stream_fields();
         self.before = match file.splice(&self.edit) {
-            Ok(removed) => Some((removed, fields)),
+            Ok(removed) => Some(Spliced {
+                removed,
+                before,
+                after: file.header.stream_fields(),
+            }),
             Err(error) => {
                 log::error!("{}: {error}", self.description);
                 None
@@ -335,8 +348,13 @@ impl UndoableCommand<VgmFile> for SpliceCommands {
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
-        if let Some((removed, fields)) = self.before.take() {
-            file.unsplice(&self.edit, removed.as_deref(), fields);
+        if let Some(spliced) = self.before.take() {
+            file.unsplice(
+                &self.edit,
+                spliced.removed.as_deref(),
+                spliced.before,
+                spliced.after,
+            );
         }
     }
 }

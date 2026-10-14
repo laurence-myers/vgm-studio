@@ -765,58 +765,87 @@ impl VgmFile {
     /// [`InsertSide`]: crate::vgm::InsertSide
     pub fn splice(&mut self, edit: &StreamEdit) -> Result<Option<Box<[u8]>>> {
         self.check_splice(edit)?;
-        let loop_index = self.loop_index();
-        let loop_end = self.loop_end_index();
-        // The header's own claims, and the stream's time they stand for, so
-        // the edit can move them by its own time and correct nothing else.
-        let declared_total = self.header.total_samples();
-        let declared_loop = self.header.loop_samples();
-        let (total_before, span_before) = self.stream().map_or((0, None), |stream| {
-            (
-                stream.total_samples(),
-                loop_span(stream, loop_index, loop_end),
-            )
-        });
-
+        let claims = self.header_claims();
         let VgmBody::Commands(stream) = &mut self.body else {
             unreachable!("checked by check_splice");
         };
         let (removed, loop_index, loop_end) = match edit {
-            StreamEdit::Replace { index, bytes } => {
-                (Some(stream.replace(*index, bytes)), loop_index, loop_end)
-            }
+            StreamEdit::Replace { index, bytes } => (
+                Some(stream.replace(*index, bytes)),
+                claims.loop_index,
+                claims.loop_end,
+            ),
             StreamEdit::Insert { at, rows, side } => {
                 stream.insert_rows(*at, rows);
                 let slide = |boundary: usize| {
                     crate::vgm::edit::slide_boundary(boundary, *at, rows.len(), *side)
                 };
-                (None, loop_index.map(slide), loop_end.map(slide))
+                (
+                    None,
+                    claims.loop_index.map(slide),
+                    claims.loop_end.map(slide),
+                )
             }
         };
+        self.move_header(&claims, loop_index, loop_end);
+        self.refresh_opl();
+        Ok(removed)
+    }
+
+    /// What the header claims, and what the stream says those claims stand
+    /// for, before an edit: what [`Self::move_header`] moves from.
+    fn header_claims(&self) -> HeaderClaims {
+        let loop_index = self.loop_index();
+        let loop_end = self.loop_end_index();
+        let (total, span) = self.stream().map_or((0, None), |stream| {
+            (
+                stream.total_samples(),
+                loop_span(stream, loop_index, loop_end),
+            )
+        });
+        HeaderClaims {
+            loop_index,
+            loop_end,
+            declared_total: self.header.total_samples(),
+            declared_loop: self.header.loop_samples(),
+            total,
+            span,
+        }
+    }
+
+    /// Brings the header into step after an edit of the stream: the loop
+    /// pointer onto `loop_index` (ending at `loop_end`), and the lengths moved
+    /// by the time the edit added or took away, from what the header said in
+    /// `claims`. A header a sample off its stream stays as its writer left it
+    /// (correcting it is Fix Header's job), and a write -- no time at all --
+    /// leaves both lengths alone.
+    fn move_header(
+        &mut self,
+        claims: &HeaderClaims,
+        loop_index: Option<usize>,
+        loop_end: Option<usize>,
+    ) {
+        let Some(stream) = self.body.stream() else {
+            return;
+        };
         let total = stream.total_samples();
-        let span_after = loop_span(stream, loop_index, loop_end);
+        let span = loop_span(stream, loop_index, loop_end);
         self.repatch_header(loop_index, loop_end, total);
-        // The lengths move by what the edit changed, from what the header
-        // said: a header a sample off its stream stays as its writer left it
-        // (correcting it is Fix Header's job), and a write -- no time at all
-        // -- leaves both alone.
         let moved = |declared: u32, before: u64, after: u64| {
             let moved = i128::from(declared) + i128::from(after) - i128::from(before);
             u32::try_from(moved.max(0)).unwrap_or(u32::MAX)
         };
         self.header
-            .set_total_samples(moved(declared_total, total_before, total));
+            .set_total_samples(moved(claims.declared_total, claims.total, total));
         if let (Some(declared), Some(before), Some(after), Some(at)) = (
-            declared_loop,
-            span_before,
-            span_after,
+            claims.declared_loop,
+            claims.span,
+            span,
             self.header.loop_offset(),
         ) {
             self.header
                 .set_loop(Some(at), moved(declared, before, after));
         }
-        self.refresh_opl();
-        Ok(removed)
     }
 
     /// Whether [`Self::splice`] would take `edit`, without making it -- for a
@@ -853,25 +882,49 @@ impl VgmFile {
         Ok(())
     }
 
-    /// Undoes a [`Self::splice`]: `removed` is what it returned, and `fields`
-    /// the header's [`stream_fields`](VgmHeader::stream_fields) from before
-    /// it, put back verbatim -- exact, where working the loop back out would
-    /// not be. Nothing else in the header is touched, so a change made to it
-    /// since (the metadata dialog's, which is not undoable) survives.
-    pub fn unsplice(&mut self, edit: &StreamEdit, removed: Option<&[u8]>, fields: StreamFields) {
+    /// Undoes a [`Self::splice`]: `removed` is what it returned, and `before`
+    /// and `after` the header's [`stream_fields`](VgmHeader::stream_fields)
+    /// on either side of it.
+    ///
+    /// When the header still holds `after`, `before` goes back verbatim --
+    /// exact, where working the loop back out would not be. When something
+    /// has changed those fields since (a version upgrade that grew the header
+    /// and moved the data, a new loop point, Fix Header), writing `before`
+    /// over it would undo that too, or leave a loop pointer between rows;
+    /// instead the loop slides back over the rows taken out and the lengths
+    /// lose the edit's own time, as [`Self::splice`] moved them. Nothing else
+    /// in the header is touched.
+    pub fn unsplice(
+        &mut self,
+        edit: &StreamEdit,
+        removed: Option<&[u8]>,
+        before: StreamFields,
+        after: StreamFields,
+    ) {
+        let untouched = self.header.stream_fields() == after;
+        let claims = self.header_claims();
+        let mut taken_out = Vec::new();
         if let VgmBody::Commands(stream) = &mut self.body {
             match (edit, removed) {
                 (StreamEdit::Replace { index, .. }, Some(bytes)) => {
                     stream.replace(*index, bytes);
                 }
                 (StreamEdit::Insert { at, rows, .. }, _) => {
-                    let added: Vec<usize> = (*at..*at + rows.len()).collect();
-                    stream.delete_many(&added);
+                    taken_out = (*at..*at + rows.len()).collect();
+                    stream.delete_many(&taken_out);
                 }
                 (StreamEdit::Replace { .. }, None) => {}
             }
         }
-        self.header.restore_stream_fields(fields);
+        if untouched {
+            self.header.restore_stream_fields(before);
+        } else {
+            let len = self.len();
+            let slide = |index: usize| slide_index_past_deletion(index, &taken_out, len);
+            let loop_index = claims.loop_index.and_then(slide);
+            let loop_end = claims.loop_end.and_then(slide);
+            self.move_header(&claims, loop_index, loop_end);
+        }
         self.refresh_opl();
     }
 
@@ -1173,6 +1226,18 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// What a header claimed before an edit of the stream, beside the stream's
+/// own account of it: see `VgmFile::header_claims`.
+struct HeaderClaims {
+    loop_index: Option<usize>,
+    loop_end: Option<usize>,
+    declared_total: u32,
+    declared_loop: Option<u32>,
+    /// The stream's length, and the loop's span in it.
+    total: u64,
+    span: Option<u64>,
 }
 
 /// The time a loop spans in `stream`: from `start` to the deliberately short
@@ -1943,6 +2008,76 @@ mod tests {
     }
 
     /// An OPL write added to an OPL file leaves it an OPL file.
+    /// [`trimmable`]'s stream behind a 0x40-byte v1.50 header: one a version
+    /// upgrade has to grow, moving the data (and the loop pointer) later.
+    fn trimmable_short_header() -> Vec<u8> {
+        let long = trimmable();
+        let mut bytes = long[..0x40].to_vec();
+        put_u32(&mut bytes, offset::VERSION, 0x150);
+        put_u32(
+            &mut bytes,
+            offset::DATA_OFFSET,
+            (0x40 - offset::DATA_OFFSET) as u32,
+        );
+        put_u32(
+            &mut bytes,
+            offset::LOOP_OFFSET,
+            (0x40 + 6 - offset::LOOP_OFFSET) as u32,
+        );
+        bytes.extend_from_slice(&long[0x100..]);
+        let eof = bytes.len();
+        put_u32(&mut bytes, offset::EOF, (eof - offset::EOF) as u32);
+        bytes
+    }
+
+    /// A header change made between an edit and its undo -- here a version
+    /// upgrade, which grows the header and moves the data later -- must not
+    /// be written over with the loop pointer from before it.
+    #[test]
+    fn undoing_a_splice_after_the_header_grew_keeps_the_loop() {
+        use crate::undo::{SpliceCommands, UndoController};
+
+        let mut file = read("t.vgm", &trimmable_short_header()).unwrap();
+        assert_eq!(file.loop_index(), Some(2));
+        let mut undo = UndoController::new();
+        undo.execute(
+            Box::new(SpliceCommands::new(
+                "Edit",
+                insert(0, &[&[0x52, 0x28, 0x01]], InsertSide::Above),
+            )),
+            &mut file,
+        );
+        file = crate::vgm::version::retarget(&file, 0x161).unwrap();
+        assert_eq!(file.header.data_start(), 0x80, "the header grew");
+        assert_eq!(file.loop_index(), Some(3));
+
+        undo.undo(&mut file);
+        assert_eq!(file.len(), 5);
+        assert_eq!(file.loop_index(), Some(2), "the loop is still on its row");
+        assert_eq!(file.header.loop_samples(), Some(20_000));
+        assert_eq!(file.header.data_start(), 0x80, "and the upgrade stands");
+    }
+
+    /// A length corrected between an edit and its undo (Fix Header) stays
+    /// corrected: undo takes back only the edit's own time.
+    #[test]
+    fn undoing_a_splice_keeps_a_later_length_correction() {
+        use crate::undo::{SpliceCommands, UndoController};
+
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        let mut undo = UndoController::new();
+        undo.execute(
+            Box::new(SpliceCommands::new("Edit", replace(3, &[0x70]))), // 20000 -> 1
+            &mut file,
+        );
+        assert_eq!(file.header.total_samples(), 10_001);
+        file.header.set_total_samples(12_345);
+
+        undo.undo(&mut file);
+        assert_eq!(file.header.total_samples(), 12_345 + 19_999);
+        assert_eq!(file.header.loop_samples(), Some(20_000));
+    }
+
     #[test]
     fn an_opl_write_spliced_into_an_opl_file_keeps_it_opl() {
         let mut file = read("lsl3.vgm", VGM_FIXTURE).unwrap();
