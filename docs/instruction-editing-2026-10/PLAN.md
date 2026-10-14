@@ -364,3 +364,21 @@ real, one commit each (`d93edc9..7293d62`):
 - **Measured, not changed:** `cut_offs` folds every chip's state, but its
   worst case over the 800-rip sample is 34-37 ms (release, 1.28M rows). The
   corpus run now prints it.
+
+### Third review round (2026-10-15, "fix them all, then merge")
+
+5 findings (`bd822c0..b530f95`):
+
+- **Optimize, Crop, Delete Marked Region and Edit Instruments** undid by
+  swapping the whole file back, so they too took back later metadata edits.
+  `ReplaceVgm` now carries the current version (by retarget), loop counts,
+  volume modifier and tag onto the file it swaps in when the file changed
+  since its last swap (`VgmFile::carry_metadata_from`).
+- Undoing a delete of the loop's own row, after a header change, put the
+  loop one row late; Delete now records the loop's rows on both sides.
+- A double-click is the edit gesture only on an editable row; elsewhere (any
+  DRO row) it is two clicks, as before this work. The tests' double-click is
+  now two clicks a frame apart, as a real one arrives.
+- An OPL's port-0 register 0x04 is named for the timers alone in chip_docs
+  (the picker had suggested an OPL2 has a four-operator mode).
+- The header-changed undo paths are tested with a loop that stops short.
