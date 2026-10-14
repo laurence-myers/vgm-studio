@@ -243,6 +243,15 @@ impl ChipState {
         }
     }
 
+    /// What `cell` was last told, or `None` if nothing in the span wrote it.
+    ///
+    /// The RF5C's channel-indirected port-0 registers are not answered here
+    /// (see [`RfChannels`]).
+    #[must_use]
+    pub fn value(&self, cell: Cell) -> Option<u16> {
+        self.latches.get(&cell).map(|latch| latch.value)
+    }
+
     /// How many cells are latched. Mostly for tests and diagnostics.
     #[must_use]
     pub fn len(&self) -> usize {

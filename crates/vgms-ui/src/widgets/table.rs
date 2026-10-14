@@ -44,12 +44,14 @@ impl ScrollTo {
     }
 }
 
+/// Draws the table. Returns the instruction row double-clicked this frame, if
+/// any -- the gesture for Edit Instruction.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     editor: &mut Editor,
     scroll_to: Option<ScrollTo>,
     palette: &Palette,
-) {
+) -> Option<usize> {
     let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
     // Fold contiguous runs of waits/DAC writes before counting rows, so the table
     // draws structure rather than a wall of them. `len` is the *visible* count.
@@ -93,6 +95,7 @@ pub(crate) fn show(
         builder = builder.scroll_to_row(visible, Some(scroll_to.align));
     }
 
+    let mut double_clicked = None;
     builder
         .header(header_height, |mut header| {
             for title in editor.column_titles() {
@@ -110,7 +113,9 @@ pub(crate) fn show(
                 let visible = row.index();
                 match editor.visible_row(visible) {
                     Some(VisibleRow::Instruction(index)) => {
-                        instruction_row(&mut row, editor, index, palette);
+                        if instruction_row(&mut row, editor, index, palette) {
+                            double_clicked = Some(index);
+                        }
                     }
                     Some(VisibleRow::Summary(summary)) => {
                         summary_row(&mut row, editor, visible, &summary, palette);
@@ -130,16 +135,17 @@ pub(crate) fn show(
             egui::Rect::from_min_max(egui::pos2(area.right() - bar_width, body_top), area.max);
         crate::theme::frame_scrollbar(ui, palette, bar);
     }
+    double_clicked
 }
 
 /// One real instruction row: the five cells, selectable and click-to-select,
-/// exactly as before folding.
+/// exactly as before folding. Returns whether it was double-clicked.
 fn instruction_row(
     row: &mut egui_extras::TableRow<'_, '_>,
     editor: &mut Editor,
     index: usize,
     palette: &Palette,
-) {
+) -> bool {
     let selected = editor.selection.contains(index);
     row.set_selected(selected);
 
@@ -167,6 +173,14 @@ fn instruction_row(
     });
 
     let response = row.response();
+    if response.double_clicked() && editor.is_editable_row(index) {
+        // The gesture for editing this row. Its second click must not be read
+        // as a toggle: with Ctrl held, the pair would leave the row unselected.
+        // Where the row cannot be edited (any DRO row, another chip's write)
+        // it stays the two clicks it always was.
+        editor.selection.select_only(index);
+        return true;
+    }
     if response.clicked() {
         let modifiers = response.ctx.input(|i| i.modifiers);
         editor.selection.click(
@@ -177,6 +191,7 @@ fn instruction_row(
             },
         );
     }
+    false
 }
 
 /// A fold's summary row: a disclosure chevron and the run's count in the

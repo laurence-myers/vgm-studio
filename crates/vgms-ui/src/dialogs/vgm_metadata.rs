@@ -32,12 +32,7 @@ fn format_pos(index: usize) -> String {
 /// surrounding whitespace. `None` if it is not a hex number (the caller decides
 /// whether an empty field means "no loop" / "end of song" before calling).
 fn parse_pos(text: &str) -> Option<usize> {
-    let trimmed = text.trim();
-    let digits = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    usize::from_str_radix(digits, 16).ok()
+    usize::from_str_radix(super::hex_digits(text), 16).ok()
 }
 
 /// One entry in the version picker.

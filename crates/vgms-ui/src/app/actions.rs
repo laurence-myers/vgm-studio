@@ -39,11 +39,19 @@ impl VgmStudioApp {
             EditAction::ConvertToDro1 => self.on_convert_to_dro1(),
             EditAction::ConvertToVgm => self.on_convert_to_vgm(),
             EditAction::DeleteSelection => self.on_delete_selection(),
+            EditAction::EditInstructionSubmitted { index, value } => {
+                self.on_edit_instruction(index, value);
+            }
             EditAction::FindRegister { query, backwards } => {
                 self.find_register(&query, backwards);
             }
             EditAction::GotoSubmitted(text) => self.goto_submitted(&text),
+            EditAction::InsertCutOffs => self.on_insert_cut_offs(),
+            EditAction::InsertInstructionSubmitted { at, side, value } => {
+                self.on_insert_instruction(at, side, value);
+            }
             EditAction::OpenDroInfo => self.on_open_dro_info(),
+            EditAction::OpenEditInstruction => self.on_open_edit_instruction(),
             EditAction::OpenEditTag => self.on_open_edit_tag(),
             EditAction::OpenFindRegister => self.on_open_find_register(),
             EditAction::OpenGoto => {
@@ -51,6 +59,7 @@ impl VgmStudioApp {
                     self.dialogs.goto = Some(GotoDialog::new());
                 }
             }
+            EditAction::OpenInsertInstruction { side } => self.on_open_insert_instruction(side),
             EditAction::OpenInstruments {
                 merge_modulator_level,
             } => self.on_open_instruments(merge_modulator_level),
@@ -122,6 +131,86 @@ impl VgmStudioApp {
         if self.editor.delete_selection() {
             self.scroll_to = self.editor.selection.first().map(table::ScrollTo::centered);
             self.after_edit();
+        }
+    }
+
+    fn on_open_edit_instruction(&mut self) {
+        if !self.require_document() {
+            return;
+        }
+        match self.editor.editable_row() {
+            Ok((index, value)) => {
+                self.dialogs.instruction = Some(InstructionDialog::edit(
+                    index,
+                    value,
+                    self.editor.row_targets(),
+                ));
+            }
+            Err(why) => self.status = why.to_owned(),
+        }
+    }
+
+    fn on_edit_instruction(&mut self, index: usize, value: crate::editor::RowValue) {
+        match self.editor.edit_row(index, value) {
+            Ok(true) => {
+                self.status = crate::strings::APP_STATUS_ROW_EDITED.to_owned();
+                self.after_edit();
+                // A wait edited inside the loop moves where it ends in time.
+                self.push_loop_config();
+            }
+            Ok(false) => self.status = crate::strings::APP_STATUS_ROW_UNCHANGED.to_owned(),
+            Err(message) => self.status = message,
+        }
+    }
+
+    fn on_open_insert_instruction(&mut self, side: vgms_core::vgm::InsertSide) {
+        if !self.require_document() {
+            return;
+        }
+        if self.editor.vgm().is_none() {
+            self.status = crate::strings::APP_STATUS_ROWS_VGM_ONLY.to_owned();
+            return;
+        }
+        let targets = self.editor.row_targets();
+        if targets.is_empty() {
+            self.status = crate::strings::APP_STATUS_NO_WRITABLE_CHIP.to_owned();
+            return;
+        }
+        let (at, side) = self.editor.insert_position(side);
+        self.dialogs.instruction = Some(InstructionDialog::insert(at, side, targets));
+    }
+
+    fn on_insert_instruction(
+        &mut self,
+        at: usize,
+        side: vgms_core::vgm::InsertSide,
+        value: crate::editor::RowValue,
+    ) {
+        match self.editor.insert_row(at, side, value) {
+            Ok(()) => {
+                self.status = crate::strings::APP_STATUS_ROW_INSERTED.to_owned();
+                self.scroll_to = Some(table::ScrollTo::centered(at));
+                self.after_edit();
+                // The rows the loop is armed by have moved.
+                self.push_loop_config();
+            }
+            Err(message) => self.status = message,
+        }
+    }
+
+    fn on_insert_cut_offs(&mut self) {
+        if !self.require_document() {
+            return;
+        }
+        match self.editor.insert_cut_offs() {
+            Ok(0) => self.status = crate::strings::APP_STATUS_NOTHING_SOUNDING.to_owned(),
+            Ok(count) => {
+                self.status = crate::strings::app_status_cut_offs(count);
+                self.scroll_to = self.editor.selection.first().map(table::ScrollTo::centered);
+                self.after_edit();
+                self.push_loop_config();
+            }
+            Err(message) => self.status = message,
         }
     }
 
@@ -225,6 +314,7 @@ impl VgmStudioApp {
                 Some(description) => {
                     self.status = crate::strings::app_status_redone(&description);
                     self.after_edit();
+                    self.push_loop_config();
                 }
                 None => self.status = crate::strings::APP_STATUS_NOTHING_TO_REDO.to_owned(),
             }
@@ -283,6 +373,9 @@ impl VgmStudioApp {
                 Some(description) => {
                     self.status = crate::strings::app_status_undone(&description);
                     self.after_edit();
+                    // The markers went back with the rows, and the times
+                    // they stand for may have moved.
+                    self.push_loop_config();
                 }
                 None => self.status = crate::strings::APP_STATUS_NOTHING_TO_UNDO.to_owned(),
             }

@@ -372,7 +372,12 @@ impl VgmStudioApp {
                         // bright face colour; scope it to the data-well tone so it
                         // does not flash teal under the yellow text.
                         ui.visuals_mut().widgets.hovered.bg_fill = p.data_hover;
-                        table::show(ui, &mut self.editor, self.scroll_to.take(), p);
+                        let double_clicked =
+                            table::show(ui, &mut self.editor, self.scroll_to.take(), p);
+                        if double_clicked.is_some() {
+                            // The first click of the two selected the row.
+                            actions.push(Action::Edit(EditAction::OpenEditInstruction));
+                        }
                     } else {
                         ui.visuals_mut().override_text_color = Some(p.data_label);
                         ui.centered_and_justified(|ui| {
@@ -1212,6 +1217,14 @@ impl VgmStudioApp {
             if input.consume_shortcut(&menus::GOTO) {
                 actions.push(Action::Edit(EditAction::OpenGoto));
             }
+            if input.consume_shortcut(&menus::CUT_OFFS) {
+                actions.push(Action::Edit(EditAction::InsertCutOffs));
+            }
+            if input.consume_shortcut(&menus::INSERT_BELOW) {
+                actions.push(Action::Edit(EditAction::OpenInsertInstruction {
+                    side: vgms_core::vgm::InsertSide::Below,
+                }));
+            }
             if input.consume_shortcut(&menus::FIND_REGISTER) {
                 actions.push(Action::Edit(EditAction::OpenFindRegister));
             }
@@ -1241,6 +1254,15 @@ impl VgmStudioApp {
                 || input.key_pressed(menus::DELETE_SELECTION_ALT.logical_key)
             {
                 actions.push(Action::Edit(EditAction::DeleteSelection));
+            }
+            if input.key_pressed(menus::EDIT_INSTRUCTION.logical_key) {
+                actions.push(Action::Edit(EditAction::OpenEditInstruction));
+            }
+            // Alt+Insert, its "below" twin, is consumed with the shortcuts.
+            if input.key_pressed(menus::INSERT_ABOVE.logical_key) {
+                actions.push(Action::Edit(EditAction::OpenInsertInstruction {
+                    side: vgms_core::vgm::InsertSide::Above,
+                }));
             }
             if input.key_pressed(menus::PLAY_STOP.logical_key) {
                 actions.push(Action::Playback(PlaybackAction::TogglePlayback));

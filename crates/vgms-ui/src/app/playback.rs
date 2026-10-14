@@ -207,12 +207,7 @@ impl VgmStudioApp {
         let len = self.editor.len();
         // The Pos. column is hex, so Goto reads hex too (an optional 0x is fine),
         // and the messages echo the position in hex.
-        let trimmed = text.trim();
-        let digits = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-            .unwrap_or(trimmed);
-        match usize::from_str_radix(digits, 16) {
+        match usize::from_str_radix(crate::dialogs::hex_digits(text), 16) {
             Err(_) => self.status = crate::strings::app_status_goto_invalid(text),
             Ok(position) if position >= len => {
                 self.status = crate::strings::app_status_goto_out_of_range(position);

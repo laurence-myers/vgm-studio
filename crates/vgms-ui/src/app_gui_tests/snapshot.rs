@@ -85,6 +85,42 @@ fn snapshot_dro_info_dialog() {
     settled_snapshot(&mut harness, "dro_info_dialog");
 }
 
+/// Edit Instruction on a key-on write: the chip, the register, the value, and
+/// each field of the value under them.
+#[test]
+fn snapshot_instruction_dialog() {
+    let file = crate::test_song::instruments_vgm();
+    let key_on = (0..file.len())
+        .find(|&index| file.stream().unwrap().raw_command(index) == Some(&[0x5E, 0xB1, 0x31]))
+        .unwrap();
+    let (mut harness, _handles) = build(Some(picked_vgm(&file)), false, true);
+    harness.state_mut().editor.selection.select_only(key_on);
+    harness.key_press(Key::Enter);
+    harness.run();
+    settled_snapshot(&mut harness, "instruction_dialog");
+}
+
+/// Insert Instruction with a register typed and no value yet: the register is
+/// described already, its fields listed without values.
+#[test]
+fn snapshot_insert_instruction_dialog() {
+    let (mut harness, _handles) = build(
+        Some(picked_vgm(&crate::test_song::instruments_vgm())),
+        false,
+        true,
+    );
+    harness.state_mut().editor.selection.select_only(3);
+    harness.key_press(Key::Insert);
+    harness.run();
+    harness
+        .get_all_by_role(egui::accesskit::Role::MultilineTextInput)
+        .next()
+        .unwrap()
+        .type_text("83");
+    harness.run();
+    settled_snapshot(&mut harness, "insert_instruction_dialog");
+}
+
 #[test]
 fn snapshot_gd3_tag_dialog() {
     // The Game Name is longer than the field is wide: it must wrap at the

@@ -130,6 +130,17 @@ impl RangeMarkers {
         }
     }
 
+    /// Slides both markers past `count` rows inserted at `at` on `side`, by the
+    /// rule the file's own loop moves by
+    /// ([`slide_boundary`](vgms_core::vgm::edit::slide_boundary)).
+    pub fn after_insert(&mut self, at: usize, count: usize, side: vgms_core::vgm::InsertSide) {
+        let slide = |boundary| vgms_core::vgm::edit::slide_boundary(boundary, at, count, side);
+        *self = Self {
+            start: slide(self.start),
+            end: slide(self.end),
+        };
+    }
+
     /// Pulls the range back inside a song of `len` instructions, after an undo or
     /// redo resized it. A range left with nothing to point at reverts to the
     /// whole song.
@@ -292,5 +303,29 @@ mod tests {
         looping.set_loop_rows(Some(1), None);
         let markers = RangeMarkers::from_vgm(&looping);
         assert_eq!((markers.start(), markers.end()), (1, looping.len()));
+    }
+
+    /// Rows inserted on a marker join the row they went in beside, as the
+    /// file's own loop does.
+    #[test]
+    fn an_insert_slides_the_markers_by_the_files_rule() {
+        use vgms_core::vgm::InsertSide::{Above, Below};
+        let marked = RangeMarkers { start: 2, end: 5 };
+        let after = |at, side| {
+            let mut markers = marked;
+            markers.after_insert(at, 2, side);
+            (markers.start, markers.end)
+        };
+        assert_eq!(after(0, Above), (4, 7), "before both");
+        assert_eq!(after(2, Above), (2, 7), "above the first row: inside");
+        assert_eq!(after(2, Below), (4, 7), "below the row before: outside");
+        assert_eq!(after(5, Below), (2, 7), "below the last row: inside");
+        assert_eq!(after(5, Above), (2, 5), "above the row after: outside");
+        assert_eq!(after(6, Above), (2, 5), "after both");
+
+        // A region running to the end keeps running to it.
+        let mut to_end = RangeMarkers { start: 2, end: 5 };
+        to_end.after_insert(5, 1, Below);
+        assert_eq!(to_end.end, 6);
     }
 }

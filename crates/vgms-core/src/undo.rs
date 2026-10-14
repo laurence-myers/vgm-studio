@@ -226,12 +226,18 @@ pub struct DeleteCommands {
     indices: Vec<usize>,
     /// The removed commands, ascending by index. Captured on `apply`.
     deleted: Vec<InsertEntry>,
-    /// The header's derived fields before the delete, restored verbatim on
-    /// revert -- exact, where sliding the loop index back would not be (a loop
-    /// point that was itself deleted cannot be recovered by arithmetic).
-    previous_loop: Option<usize>,
-    previous_loop_samples: u32,
-    previous_total_samples: u32,
+    /// The header's stream fields before and after the delete. Restored
+    /// verbatim on revert while the header still holds the second -- exact,
+    /// where sliding the loop index back would not be (a loop point that was
+    /// itself deleted cannot be recovered by arithmetic). See
+    /// [`VgmFile::undelete`].
+    fields: Option<(
+        crate::vgm::header::StreamFields,
+        crate::vgm::header::StreamFields,
+    )>,
+    /// The loop's rows before and after the delete, for the revert that
+    /// cannot restore the fields verbatim.
+    rows: (crate::vgm::file::LoopRows, crate::vgm::file::LoopRows),
 }
 
 impl DeleteCommands {
@@ -260,9 +266,8 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
 
     fn apply(&mut self, file: &mut VgmFile) {
         self.indices.retain(|&index| index < file.len());
-        self.previous_loop = file.header.loop_offset();
-        self.previous_loop_samples = file.header.loop_samples().unwrap_or(0);
-        self.previous_total_samples = file.header.total_samples();
+        let before = file.header.stream_fields();
+        let rows_before = file.loop_rows();
 
         self.deleted = match file.stream() {
             Some(stream) => self
@@ -279,13 +284,84 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
         };
 
         file.delete_commands(&self.indices);
+        self.fields = Some((before, file.header.stream_fields()));
+        self.rows = (rows_before, file.loop_rows());
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
-        file.insert_commands(&self.deleted);
-        file.header
-            .set_loop(self.previous_loop, self.previous_loop_samples);
-        file.header.set_total_samples(self.previous_total_samples);
+        if let Some(fields) = self.fields.take() {
+            file.undelete(&self.deleted, fields, self.rows);
+        }
+    }
+}
+
+/// Changes one row of a VGM or adds rows to it -- Edit Instruction, Insert
+/// Instruction, Insert Note Cut-offs -- remembering what it replaced and the
+/// header fields it moved, so undo restores both exactly.
+///
+/// A delta, like [`DeleteCommands`], not a copy of the file like
+/// [`ReplaceVgm`]: an edit of one row must not cost a copy of the song. It
+/// touches only the header fields it moved, and puts them back verbatim only
+/// while they still hold what it left: an undo takes back no metadata change
+/// made since (see [`VgmFile::unsplice`]).
+#[derive(Debug)]
+pub struct SpliceCommands {
+    description: &'static str,
+    edit: crate::vgm::StreamEdit,
+    /// What the splice took out, and the header's stream fields before and
+    /// after it. Captured on `apply`; `None` while not applied, or when the
+    /// splice was refused.
+    before: Option<Spliced>,
+}
+
+/// What [`SpliceCommands`] needs to undo itself.
+#[derive(Debug)]
+struct Spliced {
+    removed: Option<Box<[u8]>>,
+    before: crate::vgm::header::StreamFields,
+    after: crate::vgm::header::StreamFields,
+}
+
+impl SpliceCommands {
+    #[must_use]
+    pub fn new(description: &'static str, edit: crate::vgm::StreamEdit) -> Self {
+        Self {
+            description,
+            edit,
+            before: None,
+        }
+    }
+}
+
+impl UndoableCommand<VgmFile> for SpliceCommands {
+    fn description(&self) -> &str {
+        self.description
+    }
+
+    fn apply(&mut self, file: &mut VgmFile) {
+        let before = file.header.stream_fields();
+        self.before = match file.splice(&self.edit) {
+            Ok(removed) => Some(Spliced {
+                removed,
+                before,
+                after: file.header.stream_fields(),
+            }),
+            Err(error) => {
+                log::error!("{}: {error}", self.description);
+                None
+            }
+        };
+    }
+
+    fn revert(&mut self, file: &mut VgmFile) {
+        if let Some(spliced) = self.before.take() {
+            file.unsplice(
+                &self.edit,
+                spliced.removed.as_deref(),
+                spliced.before,
+                spliced.after,
+            );
+        }
     }
 }
 
@@ -298,12 +374,19 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
 /// describing it as deltas would cost more than the file, while deleting a
 /// hundred rows really is a hundred small deltas and must not become a hundred
 /// copies of the song.
+///
+/// The metadata dialog's edits are not undoable, so a swap must not carry
+/// one away: when the file's header or tag has changed since this command
+/// last swapped it in, the file swapped in takes on its metadata first
+/// ([`VgmFile::carry_metadata_from`]).
 pub struct ReplaceVgm {
     description: &'static str,
     /// The file before the edit, captured on `apply`.
     before: Option<VgmFile>,
     /// The file after it, so redo does not have to recompute the edit.
     after: Option<VgmFile>,
+    /// The header and tag of the file as this command last swapped it in.
+    installed: Option<(crate::vgm::VgmHeader, Option<crate::Gd3Tag>)>,
 }
 
 impl ReplaceVgm {
@@ -315,7 +398,22 @@ impl ReplaceVgm {
             description,
             before: None,
             after: Some(edited),
+            installed: None,
         }
+    }
+
+    /// Swaps `incoming` in for `file`, carrying over any metadata change made
+    /// since the last swap, and returns what it replaced.
+    fn swap_in(&mut self, file: &mut VgmFile, mut incoming: VgmFile) -> VgmFile {
+        if self
+            .installed
+            .as_ref()
+            .is_some_and(|(header, tag)| *header != file.header || *tag != file.tag)
+        {
+            incoming.carry_metadata_from(file);
+        }
+        self.installed = Some((incoming.header.clone(), incoming.tag.clone()));
+        core::mem::replace(file, incoming)
     }
 }
 
@@ -336,14 +434,14 @@ impl UndoableCommand<VgmFile> for ReplaceVgm {
         let Some(after) = self.after.take() else {
             return;
         };
-        self.before = Some(core::mem::replace(file, after));
+        self.before = Some(self.swap_in(file, after));
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
         let Some(before) = self.before.take() else {
             return;
         };
-        self.after = Some(core::mem::replace(file, before));
+        self.after = Some(self.swap_in(file, before));
     }
 }
 

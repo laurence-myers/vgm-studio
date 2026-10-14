@@ -16,6 +16,7 @@ pub mod find_reg;
 pub mod gd3_tag;
 pub mod goto;
 pub mod help;
+pub mod instruction;
 pub mod instruments;
 pub mod licenses;
 pub mod render_wav;
@@ -36,6 +37,7 @@ pub use find_reg::FindRegDialog;
 pub use gd3_tag::Gd3TagDialog;
 pub use goto::GotoDialog;
 pub use help::HelpDialog;
+pub use instruction::InstructionDialog;
 pub use instruments::InstrumentsDialog;
 pub use licenses::LicensesDialog;
 pub use render_wav::RenderWavDialog;
@@ -360,6 +362,17 @@ pub(crate) fn caption_checkbox(
     }
 }
 
+/// The digits of a hex number typed into a field: trimmed, with an optional
+/// `0x`/`0X` dropped. Every hex field (Goto, Find Register, the loop points,
+/// Edit Instruction) reads its text through this, so they take the same
+/// spellings.
+pub(crate) fn hex_digits(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text)
+}
+
 /// Formats a `native`-unit time as `M:SS.s`, given the unit's per-second `rate`.
 ///
 /// Shared by Find Loop (millisecond offsets, `rate = 1000`) and Split Songs
@@ -384,6 +397,8 @@ pub struct Dialogs {
     pub dro_info: Option<DroInfoDialog>,
     pub gd3_tag: Option<Gd3TagDialog>,
     pub vgm_metadata: Option<VgmMetadataDialog>,
+    /// Edit > Edit Instruction: one row's register and value, or its wait.
+    pub instruction: Option<InstructionDialog>,
     /// Edit > Instruments: the patches an OPL song plays.
     pub instruments: Option<InstrumentsDialog>,
     pub settings: Option<SettingsDialog>,
@@ -424,6 +439,7 @@ impl Dialogs {
             || self.dro_info.is_some()
             || self.gd3_tag.is_some()
             || self.vgm_metadata.is_some()
+            || self.instruction.is_some()
             || self.instruments.is_some()
             || self.settings.is_some()
             || self.track_edit.is_some()
@@ -458,6 +474,7 @@ impl Dialogs {
         retain(&mut self.dro_info, |d| d.show(ctx, palette, actions));
         retain(&mut self.gd3_tag, |d| d.show(ctx, palette, actions));
         retain(&mut self.vgm_metadata, |d| d.show(ctx, palette, actions));
+        retain(&mut self.instruction, |d| d.show(ctx, palette, actions));
         retain(&mut self.instruments, |d| d.show(ctx, palette, actions));
         retain(&mut self.settings, |d| d.show(ctx, palette, actions));
         retain(&mut self.track_edit, |d| d.show(ctx, palette, actions));
@@ -489,6 +506,14 @@ mod tests {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable as _;
     use vgms_core::config::ThemeChoice;
+
+    #[test]
+    fn hex_digits_drop_the_prefix_and_the_spaces() {
+        assert_eq!(super::hex_digits(" 0x2A "), "2A");
+        assert_eq!(super::hex_digits("0Xff"), "ff");
+        assert_eq!(super::hex_digits("b0"), "b0");
+        assert_eq!(super::hex_digits("  "), "");
+    }
 
     #[test]
     fn fmt_time_reads_as_minutes_and_seconds() {

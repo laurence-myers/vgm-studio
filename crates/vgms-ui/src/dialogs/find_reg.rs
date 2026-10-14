@@ -269,13 +269,8 @@ impl Find {
     /// What the current selection picks: the hex box when it holds a valid
     /// address, else the register dropdown.
     fn selected(&self) -> Option<Selected> {
-        let hex = self.hex.trim();
-        if !hex.is_empty() {
-            let digits = hex
-                .strip_prefix("0x")
-                .or_else(|| hex.strip_prefix("0X"))
-                .unwrap_or(hex);
-            let addr = u16::from_str_radix(digits, 16).ok()?;
+        if !self.hex.trim().is_empty() {
+            let addr = u16::from_str_radix(super::hex_digits(&self.hex), 16).ok()?;
             return Some(Selected::Addr(addr));
         }
         Some(match self.registers.get(self.reg)?.what {

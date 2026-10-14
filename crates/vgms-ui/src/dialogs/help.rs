@@ -160,6 +160,22 @@ const SECTIONS: &[Section] = &[
                 "Delete the selected instructions",
             ),
             (
+                Keys::Bound(&[menus::EDIT_INSTRUCTION]),
+                "Edit the selected row: a wait, or an OPL2/OPL3 write (VGM only)",
+            ),
+            (
+                Keys::Bound(&[menus::INSERT_ABOVE]),
+                "Insert an OPL2/OPL3 write above the selection, or at the end with nothing selected (VGM only)",
+            ),
+            (
+                Keys::Bound(&[menus::INSERT_BELOW]),
+                "Insert one below the selection, or at the end",
+            ),
+            (
+                Keys::Bound(&[menus::CUT_OFFS]),
+                "Key off every voice sounding at the selected row (OPL2/OPL3 VGM only)",
+            ),
+            (
                 Keys::Bound(&[menus::SET_LOOP_START]),
                 "Set the loop start at the selected row",
             ),
@@ -194,6 +210,7 @@ const SECTIONS: &[Section] = &[
                 Keys::Text("Shift+click a row"),
                 "Extend the selection to it",
             ),
+            (Keys::Text("Double-click a row"), "Edit it"),
         ],
     },
     Section {

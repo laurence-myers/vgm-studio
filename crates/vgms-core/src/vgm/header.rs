@@ -345,6 +345,15 @@ impl ChipKind {
     }
 }
 
+/// The header fields an edit of the stream re-derives, as stored: see
+/// [`VgmHeader::stream_fields`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamFields {
+    loop_offset: u32,
+    loop_samples: u32,
+    total_samples: u32,
+}
+
 /// A chip a file actually declares: the clock, and what the flag bits say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChipUse {
@@ -601,6 +610,27 @@ impl VgmHeader {
     pub fn set_total_samples(&mut self, samples: u32) {
         put_u32(&mut self.raw, offset::TOTAL_SAMPLES, samples);
         self.total_samples = samples;
+    }
+
+    /// The fields an edit of the stream re-derives -- the loop's offset and
+    /// length and the song's length -- exactly as stored, for an undo to put
+    /// back with [`Self::restore_stream_fields`] and touch nothing else.
+    #[must_use]
+    pub const fn stream_fields(&self) -> StreamFields {
+        StreamFields {
+            loop_offset: self.loop_offset,
+            loop_samples: self.loop_num_samples,
+            total_samples: self.total_samples,
+        }
+    }
+
+    /// Puts back what [`Self::stream_fields`] captured, byte for byte.
+    pub fn restore_stream_fields(&mut self, fields: StreamFields) {
+        put_u32(&mut self.raw, offset::LOOP_OFFSET, fields.loop_offset);
+        put_u32(&mut self.raw, offset::LOOP_NUM_SAMPLES, fields.loop_samples);
+        self.loop_offset = fields.loop_offset;
+        self.loop_num_samples = fields.loop_samples;
+        self.set_total_samples(fields.total_samples);
     }
 
     /// Restamps the version, in the parsed value and the raw bytes both.

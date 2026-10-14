@@ -41,6 +41,13 @@ const TIMER_CONTROL: RegisterDoc = RegisterDoc {
         bf("Timer 2 Start", 0b0000_0001),
     ],
 };
+/// [`TIMER_CONTROL`] where the port is known to be the first: there 0x04 is
+/// the timer controls alone. The merged name is `regdata`'s, for a DRO
+/// stream whose bank a v1 capture may not say.
+const TIMER_CONTROL_FLAGS: RegisterDoc = RegisterDoc {
+    name: "Timer Control Flags (IRQ Reset / Mask / Start)",
+    fields: TIMER_CONTROL.fields,
+};
 const FOUR_OPERATOR_ENABLE: RegisterDoc = RegisterDoc {
     name: "Four-Operator Enable",
     fields: &[
@@ -245,6 +252,12 @@ pub(super) fn doc(chip: ChipKind, port: u8, addr: u16) -> Option<&'static Regist
         )
     {
         return None;
+    }
+    // The port is known here, and on the first register file 0x04 is the
+    // timers' alone (an OPL3's four-operator enables are at port 1's 0x04,
+    // which resolved above to its own kind).
+    if kind == RegisterKind::TimerControlOrFourOperator {
+        return Some(&TIMER_CONTROL_FLAGS);
     }
     Some(doc_for_kind(kind))
 }

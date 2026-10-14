@@ -23,6 +23,31 @@ fn the_opl_docs_mirror_regdata_exactly() {
     }
 }
 
+/// Register 0x04 is the timer controls on the first register file and the
+/// four-operator enables on an OPL3's second. With the port known, the first
+/// is not described as the second -- no OPL2 has a four-operator mode.
+#[test]
+fn register_four_is_named_for_its_port() {
+    use crate::vgm::ChipKind as K;
+    for chip in [K::Ym3812, K::Ymf262, K::Ym3526] {
+        let doc = register_doc(chip, 0, 0x04).unwrap();
+        assert_eq!(
+            doc.name, "Timer Control Flags (IRQ Reset / Mask / Start)",
+            "{chip:?}"
+        );
+        assert!(
+            doc.fields
+                .iter()
+                .all(|field| field.description.contains("Timer")
+                    || field.description.contains("IRQ"))
+        );
+    }
+    assert_eq!(
+        register_doc(K::Ymf262, 1, 0x04).unwrap().name,
+        "Four-Operator Enable"
+    );
+}
+
 /// The lookup honours the OPL bank precedence and the chip's generation: the
 /// OPL3-only registers exist only for the YMF262.
 #[test]

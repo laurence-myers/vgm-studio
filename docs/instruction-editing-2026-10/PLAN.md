@@ -1,8 +1,11 @@
 # Instruction editing: edit, add, and note cut-offs
 
-Status: **planned** (2026-10-14). Nothing built yet. Follows the OPL
-instruments work (`docs/opl-instruments-2026-10/`), merged to `main` at
-`865bcae`.
+Status: **built** (2026-10-14, branch `instruction-editing-2026-10`,
+`1bc13b6..`), with the owner's answers to the questions at the end applied:
+no DRO, no hard cut, waits editable now, the keys as proposed. What building
+it changed is under [Outcome](#outcome); the decisions below are the plan as
+written. Follows the OPL instruments work (`docs/opl-instruments-2026-10/`),
+merged to `main` at `865bcae`.
 
 ## What it is for
 
@@ -250,8 +253,132 @@ with no new core code. It is left out unless asked for.
 ## Questions for the owner
 
 1. DRO support: disable (planned) or convert to VGM on edit, as the
-   instruments rewrite does?
-2. Hard cut (step 6): wanted now, later, or not at all?
-3. Wait editing: in this round, or after more chips?
+   instruments rewrite does? **Answer: no DRO support.**
+2. Hard cut (step 6): wanted now, later, or not at all? **Answer: no.**
+3. Wait editing: in this round, or after more chips? **Answer: this round.**
 4. Key choice: `Enter` / `Insert` / `Shift+Insert` / `Ctrl+K`. All four are
-   free today (checked in `menus.rs`).
+   free today (checked in `menus.rs`). **Answer: fine** -- but see the
+   Outcome: Shift+Insert could not be had.
+
+## Outcome
+
+Built as planned, steps 1-5 and 7 (step 6, the hard cut, was declined), one
+commit each, plus one the owner asked for mid-build. What changed on the way:
+
+- **Shift+Insert is Alt+Insert.** egui-winit turns Shift+Insert into a Paste
+  event on Windows (`is_paste_command`) and never reports the key, so it
+  would have done nothing on the owner's machine. Insert-below is Alt+Insert
+  (`menus::INSERT_BELOW`, consumed with the modified shortcuts).
+- **The loop rule is "joins the row beside it", not "outside".** Decision 3
+  as written made it impossible to put a row at the very start of the loop.
+  A row inserted exactly on a boundary now joins the row it was inserted next
+  to (`vgm::edit::InsertSide`, `slide_boundary`): above the loop's first row,
+  it is inside; below the row before it, outside. Same for the short loop end.
+  - One limit is the format's: a short loop end is stored in *samples*, so it
+    lands on the first row of its instant when re-read. Zero-time rows
+    inserted right at such an end read back as outside it, whichever side
+    they went in on. The editor's markers say what was asked until reload.
+- **Waits are editable** (the owner's answer to question 3). A wait row's
+  dialog takes samples, 0 to 65535, and shows the time; a wait is spelled in
+  its shortest form (`0x70`-`0x7F`, `0x62`, `0x63`, else `0x61`). Inserting
+  is still writes only.
+- **DRO: hidden, not greyed.** The Edit menu hides format-specific items for
+  the other format (its existing rule), so the three items do not appear for
+  a DRO; the keys say "Instructions can be edited in a VGM only." instead.
+  A VGM without an OPL2/OPL3 greys Insert and Cut-offs.
+- **The seam's API** is `editable_targets`, `encode_write`, `encode_wait`,
+  `write_limits` (in place of `address_range`/`value_range`), `is_editable`,
+  `cut_offs(stream, header, row)` and, from the request below,
+  `register_place` and `reaches_chip`. `StreamEdit` is a `Replace` of one row
+  or an `Insert` of rows at one place, which is all three features need.
+- **The register is described as it is typed** (owner's request, mid-build).
+  The dialog names the register, the channel and operator it acts on, and its
+  fields -- before a value is typed, with each field's value once one is --
+  and a drop-down beside the register field lists every documented register
+  of the chosen chip and port, by name and place. Addresses between operator
+  slots are left out of it and, typed, are said to be ignored by the chip.
+  The description is held at a fixed height so the dialog does not jump (it
+  did, and moved its OK button from under a kittest click).
+- **Tests**: as planned, with the rendered test in
+  `crates/vgms-app/tests/cut_offs_audio.rs` (a fast-release tone cut after
+  key-on is silent by 50 ms through the shipped cores) and the corpus test in
+  `crates/vgms-app/tests/cut_offs_corpus.rs` (ignored; needs
+  `VGMSTUDIO_VGMRIPS_CORPUS`).
+- **Not verified by hand.** Nobody has used the dialog in the running app or
+  listened to a cut-off; what is measured is the kittest GUI tests, the
+  snapshots, and the two render/corpus tests above.
+
+### Review round (adversarial review, owner said "verify and fix all")
+
+14 findings, each reproduced by a failing test before its fix where it was
+real, one commit each (`d93edc9..7293d62`):
+
+- **Undo restored the whole header** (decision 3 said "header fields it
+  moved"; the code snapshotted all of it), so undoing an edit took back a
+  later, not-undoable metadata change. Now `VgmHeader::stream_fields`: the
+  loop offset, loop length and total, stored values verbatim.
+- **Undo/redo left the loop markers slid**; a region running to the end
+  could end past the song after undoing an insert, and the loop never
+  wrapped. The editor keeps the markers before and after each VGM history
+  step (`vgm_markers`) and puts them back unless they were moved since; this
+  fixes undoing a delete or crop too. The app re-arms the loop after undo.
+- **A refused splice still became an undo step**, reported as done.
+  `VgmFile::check_splice` is asked first now.
+- **Edit could move a write to a chip the file lacks**; now only to its own
+  chip or a declared one.
+- **A splice re-derived the header's lengths from the stream**, so the
+  corpus's two rips with a loop length a sample short had it "corrected" by
+  inserting writes. A splice now moves the declared lengths by its own time
+  and nothing else (Fix Header corrects headers). The corpus test is clean:
+  800 rips, 700 cuts, 0 failures.
+- A dual OPL2's second chip is channels 10-18 in the description, as in the
+  mixer; a Ctrl+double-click no longer deselects the row it means to edit; an
+  insert past the end says the row is gone; one shared hex-field reader; a
+  dead accessor gone; the menu no longer builds a list per frame.
+- **Not changed, with reasons:** a wait edited to 0 can leave a zero-length
+  loop -- VGMPlay ignores one ("Ignored Zero-Sample-Loop!", in the binary)
+  and our engine refuses to loop a region that renders nothing, and the
+  delete path already does the same on purpose. An unwalkable VGM never
+  loads as a document (`LoadFailure::Unwalkable`), so its status case cannot
+  arise. chip_docs has no field-value decoding to reuse.
+
+### Second review round (same day, "verify and fix all")
+
+7 findings (`6afd501..9c7d59c`):
+
+- **Undo still wrote stale loop fields** when a non-undoable change had moved
+  them since. A VGM Metadata save that retargets the version grows the
+  header and shifts the data later; undoing an earlier insert then restored
+  a loop pointer between rows, and the loop was lost. Now the undo restores
+  the fields verbatim only while the header still holds what the edit left
+  (`StreamFields` on both sides); otherwise it slides the loop back and takes
+  off the edit's own time (`move_header`). Delete's undo had the same flaw
+  and gets the same treatment (`VgmFile::undelete`).
+- **One header policy for every row edit:** delete now also moves the
+  declared lengths by its own time instead of re-deriving them, as a splice
+  does.
+- Ctrl+K on a VGM with no OPL says the chip cannot be cut, not that nothing
+  is sounding; Edit's chip refusal has its own wording; a held Enter no
+  longer OKs the dialog it opened (egui marks a key still down as a repeat);
+  Help says Insert with nothing selected goes at the end.
+- **Measured, not changed:** `cut_offs` folds every chip's state, but its
+  worst case over the 800-rip sample is 34-37 ms (release, 1.28M rows). The
+  corpus run now prints it.
+
+### Third review round (2026-10-15, "fix them all, then merge")
+
+5 findings (`bd822c0..b530f95`):
+
+- **Optimize, Crop, Delete Marked Region and Edit Instruments** undid by
+  swapping the whole file back, so they too took back later metadata edits.
+  `ReplaceVgm` now carries the current version (by retarget), loop counts,
+  volume modifier and tag onto the file it swaps in when the file changed
+  since its last swap (`VgmFile::carry_metadata_from`).
+- Undoing a delete of the loop's own row, after a header change, put the
+  loop one row late; Delete now records the loop's rows on both sides.
+- A double-click is the edit gesture only on an editable row; elsewhere (any
+  DRO row) it is two clicks, as before this work. The tests' double-click is
+  now two clicks a frame apart, as a real one arrives.
+- An OPL's port-0 register 0x04 is named for the timers alone in chip_docs
+  (the picker had suggested an OPL2 has a four-operator mode).
+- The header-changed undo paths are tested with a loop that stops short.
