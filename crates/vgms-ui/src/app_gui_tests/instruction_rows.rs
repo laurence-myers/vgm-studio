@@ -291,3 +291,54 @@ fn a_dro_has_nothing_to_insert() {
         crate::strings::APP_STATUS_ROWS_VGM_ONLY
     );
 }
+
+// -- Insert Note Cut-offs -------------------------------------------------------
+
+#[test]
+fn ctrl_k_keys_off_what_is_sounding_and_ctrl_z_takes_it_back() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    let len = harness.state().editor.len();
+    let stream_row = |bytes: &[u8]| {
+        let stream = harness.state().editor.vgm().unwrap().stream().unwrap();
+        (0..stream.len())
+            .find(|&index| stream.raw_command(index) == Some(bytes))
+            .unwrap()
+    };
+    // Just after the snare goes down, under the held pad.
+    let at = stream_row(&[0x5E, 0xBD, 0x28]) + 1;
+    harness.state_mut().editor.selection.select_only(at);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+
+    assert_eq!(harness.state().editor.len(), len + 2);
+    assert_eq!(row_bytes(&harness, at), [0x5E, 0xB0, 0x0D]);
+    assert_eq!(row_bytes(&harness, at + 1), [0x5E, 0xBD, 0x20]);
+    assert_eq!(
+        harness.state().status,
+        crate::strings::app_status_cut_offs(2)
+    );
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(
+        harness.state().editor.save_bytes().unwrap(),
+        instruments_vgm_bytes()
+    );
+}
+
+#[test]
+fn nothing_sounding_is_said_and_not_edited() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    harness.state_mut().editor.selection.select_only(0);
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness
+        .get_by_label_contains("Insert Note Cut-offs")
+        .click();
+    harness.run();
+    assert_eq!(
+        harness.state().status,
+        crate::strings::APP_STATUS_NOTHING_SOUNDING
+    );
+    assert!(!harness.state().editor.can_undo());
+}

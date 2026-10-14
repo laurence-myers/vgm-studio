@@ -50,6 +50,7 @@ pub const INSERT_ABOVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE
 /// Alt, not Shift: egui-winit turns Shift+Insert into a Paste on Windows and
 /// never reports the key.
 pub const INSERT_BELOW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Insert);
+pub const CUT_OFFS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
 // Pack mode's own keys.
 pub const MOVE_TRACK_UP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowUp);
@@ -86,6 +87,7 @@ pub const ALL_SHORTCUTS: &[KeyboardShortcut] = &[
     EDIT_INSTRUCTION,
     INSERT_ABOVE,
     INSERT_BELOW,
+    CUT_OFFS,
     MOVE_TRACK_UP,
     MOVE_TRACK_DOWN,
 ];
@@ -441,6 +443,9 @@ pub fn bar(ui: &mut egui::Ui, palette: &Palette, state: &MenuState, actions: &mu
                 if is_vgm && enabled_item(ui, can_insert, label, Some(shortcut)) {
                     actions.push(Action::Edit(EditAction::OpenInsertInstruction { side }));
                 }
+            }
+            if is_vgm && enabled_item(ui, can_insert, "Insert Note Cut-offs", Some(&CUT_OFFS)) {
+                actions.push(Action::Edit(EditAction::InsertCutOffs));
             }
             // The Del key is handled as a plain key, not a shortcut; the hint
             // matches the label "&Delete Instruction(s)\tDEL".

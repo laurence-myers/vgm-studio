@@ -1,5 +1,5 @@
-//! Changing one row, and adding one: Edit > Edit Instruction and Insert
-//! Instruction.
+//! Changing one row, and adding rows: Edit > Edit Instruction, Insert
+//! Instruction and Insert Note Cut-offs.
 //!
 //! VGM documents only. A DRO spells its registers through a codemap (v2) or
 //! its own escapes (v1), and the owner ruled it out. What a row may hold, and
@@ -177,6 +177,40 @@ impl Editor {
         self.selection.select_only(at);
         self.bump_revision();
         Ok(())
+    }
+
+    /// Keys off every voice sounding at the first selected row (or at the end
+    /// of the song with nothing selected), undoably ("Insert Note Cut-offs"),
+    /// and selects the rows it added. Returns how many it added: none, and no
+    /// edit, when nothing is sounding there.
+    ///
+    /// # Errors
+    /// If no VGM is loaded.
+    pub fn insert_cut_offs(&mut self) -> Result<usize, String> {
+        let (at, side) = self.insert_position(InsertSide::Above);
+        let file = self
+            .vgm
+            .as_mut()
+            .ok_or(crate::strings::APP_STATUS_ROWS_VGM_ONLY)?;
+        let Some(stream) = file.stream() else {
+            return Err(crate::strings::APP_STATUS_ROWS_VGM_ONLY.to_owned());
+        };
+        let rows = edit::cut_offs(stream, &file.header, at);
+        let count = rows.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        self.vgm_undo.execute(
+            Box::new(SpliceCommands::new(
+                "Insert Note Cut-offs",
+                StreamEdit::Insert { at, rows, side },
+            )),
+            file,
+        );
+        self.markers.after_insert(at, count, side);
+        self.selection.select_range(at, at + count - 1);
+        self.bump_revision();
+        Ok(count)
     }
 }
 
@@ -431,5 +465,76 @@ mod tests {
         editor.insert_row(3, InsertSide::Below, write).unwrap();
         assert_eq!((editor.markers.start(), editor.markers.end()), (4, 7));
         assert_eq!(stored(&editor), (Some(4), Some(7)));
+    }
+
+    // -- cut-offs ---------------------------------------------------------------
+
+    /// The row just after `bytes` first appears in the instruments fixture.
+    fn row_after(editor: &Editor, bytes: &[u8]) -> usize {
+        let stream = editor.vgm().unwrap().stream().unwrap();
+        (0..stream.len())
+            .find(|&index| stream.raw_command(index) == Some(bytes))
+            .unwrap()
+            + 1
+    }
+
+    #[test]
+    fn a_cut_keys_off_the_pad_and_the_snare_together() {
+        let original = crate::test_song::instruments_vgm_bytes();
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        // The snare is down, and the pad (channel 0) has been held since
+        // before it.
+        let at = row_after(&editor, &[0x5E, 0xBD, 0x28]);
+        editor.selection.select_only(at);
+
+        assert_eq!(editor.insert_cut_offs(), Ok(2));
+        let stream = editor.vgm().unwrap().stream().unwrap();
+        assert_eq!(stream.raw_command(at), Some(&[0x5E, 0xB0, 0x0D][..]));
+        assert_eq!(stream.raw_command(at + 1), Some(&[0x5E, 0xBD, 0x20][..]));
+        assert_eq!(
+            editor.selection.iter().collect::<Vec<_>>(),
+            [at, at + 1],
+            "the added rows are selected"
+        );
+        assert_eq!(editor.undo_description(), Some("Insert Note Cut-offs"));
+        editor.undo();
+        assert_eq!(editor.save_bytes().unwrap(), original);
+    }
+
+    /// Read back as notes, every note sounding at the cut ends there.
+    #[test]
+    fn after_a_cut_no_note_rings_past_it() {
+        use vgms_core::opl_patch::{ExtractOptions, extract_vgm};
+
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        let at = row_after(&editor, &[0x5E, 0xB1, 0x31]);
+        let before = extract_vgm(editor.vgm().unwrap(), ExtractOptions::default()).unwrap();
+        assert!(
+            before
+                .notes
+                .iter()
+                .any(|note| note.index < at && note.end_index.is_none_or(|end| end > at)),
+            "something is sounding at the cut to begin with"
+        );
+
+        editor.selection.select_only(at);
+        let count = editor.insert_cut_offs().unwrap();
+        assert!(count > 0);
+        let after = extract_vgm(editor.vgm().unwrap(), ExtractOptions::default()).unwrap();
+        for note in after.notes.iter().filter(|note| note.index < at) {
+            assert!(
+                note.end_index.is_some_and(|end| end < at + count),
+                "a note from row {} rings past the cut at {at}",
+                note.index
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_sounding_is_no_edit() {
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        editor.selection.select_only(0);
+        assert_eq!(editor.insert_cut_offs(), Ok(0));
+        assert!(!editor.can_undo());
     }
 }

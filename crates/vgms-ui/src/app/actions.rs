@@ -46,6 +46,7 @@ impl VgmStudioApp {
                 self.find_register(&query, backwards);
             }
             EditAction::GotoSubmitted(text) => self.goto_submitted(&text),
+            EditAction::InsertCutOffs => self.on_insert_cut_offs(),
             EditAction::InsertInstructionSubmitted { at, side, value } => {
                 self.on_insert_instruction(at, side, value);
             }
@@ -191,6 +192,22 @@ impl VgmStudioApp {
                 self.scroll_to = Some(table::ScrollTo::centered(at));
                 self.after_edit();
                 // The rows the loop is armed by have moved.
+                self.push_loop_config();
+            }
+            Err(message) => self.status = message,
+        }
+    }
+
+    fn on_insert_cut_offs(&mut self) {
+        if !self.require_document() {
+            return;
+        }
+        match self.editor.insert_cut_offs() {
+            Ok(0) => self.status = crate::strings::APP_STATUS_NOTHING_SOUNDING.to_owned(),
+            Ok(count) => {
+                self.status = crate::strings::app_status_cut_offs(count);
+                self.scroll_to = self.editor.selection.first().map(table::ScrollTo::centered);
+                self.after_edit();
                 self.push_loop_config();
             }
             Err(message) => self.status = message,

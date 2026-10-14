@@ -102,6 +102,14 @@ pub(crate) const APP_STATUS_ROW_INSERTED: &str = "Instruction inserted. Remember
 pub(crate) const APP_STATUS_NO_WRITABLE_CHIP: &str =
     "Rows can be added for this VGM's own OPL2 or OPL3 only.";
 pub(crate) const APP_STATUS_INSERT_WRITES_ONLY: &str = "Only a register write can be inserted.";
+pub(crate) const APP_STATUS_NOTHING_SOUNDING: &str = "No voice is sounding here.";
+
+/// The status after Insert Note Cut-offs added `count` key-off writes (the
+/// drums share one).
+pub(crate) fn app_status_cut_offs(count: usize) -> String {
+    let writes = if count == 1 { "write" } else { "writes" };
+    format!("Added {count} key-off {writes}. Remember to save.")
+}
 pub(crate) const APP_STATUS_NOTHING_TO_OPTIMIZE: &str = "Nothing to optimize";
 pub(crate) const APP_STATUS_LOOP_RESET: &str = "Loop markers reset to the whole song.";
 pub(crate) const APP_STATUS_LOOP_SEARCH_CANCELLED: &str = "Loop search cancelled.";

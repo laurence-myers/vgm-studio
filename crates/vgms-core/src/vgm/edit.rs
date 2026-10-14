@@ -1,5 +1,5 @@
 //! Changing one row of a VGM, or adding rows: the splices behind Edit
-//! Instruction and Insert Instruction.
+//! Instruction, Insert Instruction and Insert Note Cut-offs.
 //!
 //! An edit is described here and carried out by [`VgmFile::splice`], which is
 //! the one place that also brings the header back into step.
@@ -20,12 +20,30 @@
 //! chip with no arm is not offered, so adding one is a matter of adding its
 //! arms. A wait has no chip and is always editable.
 //!
+//! # Note cut-offs
+//!
+//! [`cut_offs`] keys off every voice sounding at a row: the writes that clear
+//! each set key-on bit, and nothing for a voice already silent. A key-off
+//! starts each voice's release, as the instrument has it; a long release
+//! rings on. It reads the state the stream has reached the first time it
+//! gets to the row; inside a loop it runs on every pass, and keys off what is
+//! sounding then.
+//!
 //! [`VgmFile::splice`]: crate::vgm::VgmFile::splice
 
+use crate::chip_state::{Cell, ChipState};
 use crate::error::{Error, Result};
+use crate::opl_patch::slots::{KEY_ON, KEY_ON_BIT, RHYTHM_BIT};
 use crate::vgm::data::command;
 use crate::vgm::header::{ChipKind, VgmHeader};
-use crate::vgm::stream::{ChipTarget, END_OF_DATA, VgmCommand, command_size};
+use crate::vgm::stream::{ChipTarget, END_OF_DATA, VgmCommand, VgmStream, command_size};
+
+/// The OPL's rhythm register, whose low five bits key the drums.
+const RHYTHM: u16 = 0xBD;
+/// The drum key bits of [`RHYTHM`]: bass drum, snare, tom, cymbal, hi-hat.
+const DRUM_KEYS: u16 = 0x1F;
+/// The melodic channels on each OPL register file.
+const OPL_CHANNELS: u16 = 9;
 
 /// The longest wait one row can hold, in samples.
 pub const MAX_WAIT: u32 = u16::MAX as u32;
@@ -127,6 +145,64 @@ pub fn is_editable(command: VgmCommand) -> bool {
         VgmCommand::Write { target, .. } => first_instance_opcode(target).is_some(),
         _ => false,
     }
+}
+
+/// The rows that key off every voice sounding just before row `row`: one
+/// write per sounding voice, chips in header order, the first instance before
+/// the second, ports in order. Empty when nothing sounds there, or the file
+/// has no chip this module can key off.
+#[must_use]
+pub fn cut_offs(stream: &VgmStream, header: &VgmHeader, row: usize) -> Vec<Box<[u8]>> {
+    let state = ChipState::fold(stream, row);
+    editable_targets(header)
+        .into_iter()
+        .flat_map(|target| {
+            key_offs(target, &state)
+                .into_iter()
+                .filter_map(move |(addr, data)| encode_write(target, addr, data))
+        })
+        .collect()
+}
+
+/// The `(register, value)` writes that key off what `target` is sounding.
+fn key_offs(target: ChipTarget, state: &ChipState) -> Vec<(u16, u16)> {
+    match target.kind {
+        ChipKind::Ym3812 | ChipKind::Ymf262 => opl_key_offs(target, state),
+        _ => Vec::new(),
+    }
+}
+
+/// An OPL's: each channel's `0xB0` with its key-on bit clear (block and
+/// F-number kept, so the release keeps its pitch), and the drums' keys in
+/// `0xBD` (the depth bits and rhythm mode kept). A 4-op pair keys on through
+/// its first channel, which this covers like any other. The rhythm register
+/// is on the first register file only.
+fn opl_key_offs(target: ChipTarget, state: &ChipState) -> Vec<(u16, u16)> {
+    let value = |addr| {
+        state.value(Cell {
+            chip: target.kind,
+            instance: target.instance,
+            port: target.port,
+            addr,
+        })
+    };
+    let key_on = u16::from(KEY_ON_BIT);
+    let mut writes: Vec<(u16, u16)> = (0..OPL_CHANNELS)
+        .map(|channel| u16::from(KEY_ON) + channel)
+        .filter_map(|addr| {
+            value(addr)
+                .filter(|data| data & key_on != 0)
+                .map(|data| (addr, data & !key_on))
+        })
+        .collect();
+    if target.port == 0
+        && let Some(data) = value(RHYTHM)
+        && data & u16::from(RHYTHM_BIT) != 0
+        && data & DRUM_KEYS != 0
+    {
+        writes.push((RHYTHM, data & !DRUM_KEYS));
+    }
+    writes
 }
 
 /// Which row new rows were inserted next to.
@@ -302,6 +378,103 @@ mod tests {
             data: 0,
         }));
         assert!(!is_editable(VgmCommand::SeekPcm(0)));
+    }
+
+    // -- cut-offs ---------------------------------------------------------------
+
+    /// A file declaring `chips` with `stream` (no end marker) for its body.
+    fn file(chips: &[(ChipKind, bool)], stream: &[u8]) -> crate::vgm::VgmFile {
+        let mut bytes = vec![0u8; 0x100];
+        bytes[..4].copy_from_slice(crate::vgm::io::MAGIC);
+        bytes[0x08..0x0C].copy_from_slice(&0x161u32.to_le_bytes());
+        bytes[0x34..0x38].copy_from_slice(&(0x100u32 - 0x34).to_le_bytes());
+        for &(kind, dual) in chips {
+            let clock = 3_579_545u32 | if dual { 0x4000_0000 } else { 0 };
+            let at = kind.clock_offset();
+            bytes[at..at + 4].copy_from_slice(&clock.to_le_bytes());
+        }
+        bytes.extend_from_slice(stream);
+        bytes.push(END_OF_DATA);
+        crate::vgm::file::read("c.vgm", &bytes).unwrap()
+    }
+
+    fn cut_at(file: &crate::vgm::VgmFile, row: usize) -> Vec<Vec<u8>> {
+        cut_offs(file.stream().unwrap(), &file.header, row)
+            .into_iter()
+            .map(Vec::from)
+            .collect()
+    }
+
+    #[test]
+    fn each_sounding_channel_is_keyed_off_with_its_pitch_kept() {
+        let file = file(
+            &[(ChipKind::Ym3812, false)],
+            &[
+                0x5A, 0xB0, 0x31, // channel 0 on, block 4
+                0x5A, 0xB3, 0x2A, // channel 3 on
+                0x5A, 0xB5, 0x2E, // channel 5 on
+                0x5A, 0xB5, 0x0E, // ... and off again
+                0x5A, 0xB8, 0x12, // channel 8 written, never on
+                0x61, 0x10, 0x00, // row 5: a wait
+            ],
+        );
+        assert_eq!(
+            cut_at(&file, 5),
+            [[0x5A, 0xB0, 0x11], [0x5A, 0xB3, 0x0A]],
+            "the two still sounding, nothing else"
+        );
+        assert_eq!(
+            cut_at(&file, 1),
+            [[0x5A, 0xB0, 0x11]],
+            "only what row 0 did"
+        );
+        assert!(
+            cut_at(&file, 0).is_empty(),
+            "nothing sounds before the first row"
+        );
+    }
+
+    #[test]
+    fn the_drums_are_keyed_off_in_one_write() {
+        let drums = file(
+            &[(ChipKind::Ym3812, false)],
+            &[
+                0x5A, 0xBD, 0xE0, // depths, rhythm mode
+                0x5A, 0xBD, 0xF8, // bass drum and snare down
+                0x61, 0x10, 0x00,
+            ],
+        );
+        assert_eq!(cut_at(&drums, 2), [[0x5A, 0xBD, 0xE0]]);
+        assert!(cut_at(&drums, 1).is_empty(), "no drum is down yet");
+
+        // Without rhythm mode the low bits key nothing.
+        let melodic = file(&[(ChipKind::Ym3812, false)], &[0x5A, 0xBD, 0x18]);
+        assert!(cut_at(&melodic, 1).is_empty());
+    }
+
+    #[test]
+    fn every_port_and_instance_is_covered() {
+        let opl3 = file(
+            &[(ChipKind::Ymf262, false)],
+            &[
+                0x5E, 0xB2, 0x20, // port 0, channel 2
+                0x5F, 0xB2, 0x24, // port 1, channel 2 (channel 11)
+                0x5F, 0xBD, 0x3F, // port 1's 0xBD is not the rhythm register
+            ],
+        );
+        assert_eq!(cut_at(&opl3, 3), [[0x5E, 0xB2, 0x00], [0x5F, 0xB2, 0x04]]);
+
+        let dual = file(
+            &[(ChipKind::Ym3812, true)],
+            &[0x5A, 0xB1, 0x20, 0xAA, 0xB1, 0x21],
+        );
+        assert_eq!(cut_at(&dual, 2), [[0x5A, 0xB1, 0x00], [0xAA, 0xB1, 0x01]]);
+    }
+
+    #[test]
+    fn a_chip_with_no_key_offs_gives_none() {
+        let mega_drive = file(&[(ChipKind::Ym2612, false)], &[0x52, 0x28, 0xF0]);
+        assert!(cut_at(&mega_drive, 1).is_empty());
     }
 
     #[test]

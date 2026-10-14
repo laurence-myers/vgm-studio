@@ -1217,6 +1217,9 @@ impl VgmStudioApp {
             if input.consume_shortcut(&menus::GOTO) {
                 actions.push(Action::Edit(EditAction::OpenGoto));
             }
+            if input.consume_shortcut(&menus::CUT_OFFS) {
+                actions.push(Action::Edit(EditAction::InsertCutOffs));
+            }
             if input.consume_shortcut(&menus::INSERT_BELOW) {
                 actions.push(Action::Edit(EditAction::OpenInsertInstruction {
                     side: vgms_core::vgm::InsertSide::Below,

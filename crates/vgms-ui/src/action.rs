@@ -99,6 +99,9 @@ pub enum EditAction {
         backwards: bool,
     },
     GotoSubmitted(String),
+    /// Key off every voice sounding at the first selected row (Edit > Insert
+    /// Note Cut-offs).
+    InsertCutOffs,
     /// Add `value` as a new row at `at`, joining the row on `side` (the
     /// Insert Instruction dialog's OK).
     InsertInstructionSubmitted {

@@ -172,6 +172,10 @@ const SECTIONS: &[Section] = &[
                 "Insert one below the selection",
             ),
             (
+                Keys::Bound(&[menus::CUT_OFFS]),
+                "Key off every voice sounding at the selected row (OPL2/OPL3 VGM only)",
+            ),
+            (
                 Keys::Bound(&[menus::SET_LOOP_START]),
                 "Set the loop start at the selected row",
             ),
