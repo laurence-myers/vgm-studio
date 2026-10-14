@@ -341,3 +341,26 @@ real, one commit each (`d93edc9..7293d62`):
   delete path already does the same on purpose. An unwalkable VGM never
   loads as a document (`LoadFailure::Unwalkable`), so its status case cannot
   arise. chip_docs has no field-value decoding to reuse.
+
+### Second review round (same day, "verify and fix all")
+
+7 findings (`6afd501..9c7d59c`):
+
+- **Undo still wrote stale loop fields** when a non-undoable change had moved
+  them since. A VGM Metadata save that retargets the version grows the
+  header and shifts the data later; undoing an earlier insert then restored
+  a loop pointer between rows, and the loop was lost. Now the undo restores
+  the fields verbatim only while the header still holds what the edit left
+  (`StreamFields` on both sides); otherwise it slides the loop back and takes
+  off the edit's own time (`move_header`). Delete's undo had the same flaw
+  and gets the same treatment (`VgmFile::undelete`).
+- **One header policy for every row edit:** delete now also moves the
+  declared lengths by its own time instead of re-deriving them, as a splice
+  does.
+- Ctrl+K on a VGM with no OPL says the chip cannot be cut, not that nothing
+  is sounding; Edit's chip refusal has its own wording; a held Enter no
+  longer OKs the dialog it opened (egui marks a key still down as a repeat);
+  Help says Insert with nothing selected goes at the end.
+- **Measured, not changed:** `cut_offs` folds every chip's state, but its
+  worst case over the 800-rip sample is 34-37 ms (release, 1.28M rows). The
+  corpus run now prints it.
