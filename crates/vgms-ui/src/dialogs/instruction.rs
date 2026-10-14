@@ -328,12 +328,7 @@ fn register_picker(
 
 /// A hex number, with or without a `0x` prefix.
 fn parse_hex(text: &str) -> Option<u16> {
-    let text = text.trim();
-    let digits = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(text);
-    u16::from_str_radix(digits, 16).ok()
+    u16::from_str_radix(super::hex_digits(text), 16).ok()
 }
 
 /// Every register of `target` that is documented, as the picker lists it:

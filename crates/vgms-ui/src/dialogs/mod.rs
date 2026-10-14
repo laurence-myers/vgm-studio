@@ -362,6 +362,17 @@ pub(crate) fn caption_checkbox(
     }
 }
 
+/// The digits of a hex number typed into a field: trimmed, with an optional
+/// `0x`/`0X` dropped. Every hex field (Goto, Find Register, the loop points,
+/// Edit Instruction) reads its text through this, so they take the same
+/// spellings.
+pub(crate) fn hex_digits(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text)
+}
+
 /// Formats a `native`-unit time as `M:SS.s`, given the unit's per-second `rate`.
 ///
 /// Shared by Find Loop (millisecond offsets, `rate = 1000`) and Split Songs
@@ -495,6 +506,14 @@ mod tests {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable as _;
     use vgms_core::config::ThemeChoice;
+
+    #[test]
+    fn hex_digits_drop_the_prefix_and_the_spaces() {
+        assert_eq!(super::hex_digits(" 0x2A "), "2A");
+        assert_eq!(super::hex_digits("0Xff"), "ff");
+        assert_eq!(super::hex_digits("b0"), "b0");
+        assert_eq!(super::hex_digits("  "), "");
+    }
 
     #[test]
     fn fmt_time_reads_as_minutes_and_seconds() {
