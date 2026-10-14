@@ -138,6 +138,8 @@ fn a_cut_off_at_the_loop_and_the_end_of_real_rips() {
         vec![(FILES_ENV, named)]
     };
 
+    // The longest cut_offs took, and where: it runs on the UI thread.
+    let mut slowest = (std::time::Duration::ZERO, String::new(), 0usize);
     for (label, paths) in batches {
         let (mut files, mut cuts, mut writes, mut silent) = (0usize, 0usize, 0usize, 0usize);
         for path in paths {
@@ -157,11 +159,17 @@ fn a_cut_off_at_the_loop_and_the_end_of_real_rips() {
             };
             files += 1;
             for at in file.loop_index().into_iter().chain([stream.len()]) {
+                let started = std::time::Instant::now();
+                let made = cut_offs(stream, &file.header, at).len();
+                let took = started.elapsed();
+                if took > slowest.0 {
+                    slowest = (took, path.display().to_string(), stream.len());
+                }
                 match check_cut(&file, at) {
                     None => silent += 1,
                     Some(outcome) => {
                         cuts += 1;
-                        writes += cut_offs(stream, &file.header, at).len();
+                        writes += made;
                         if let Err(why) = outcome {
                             failures.push(format!("{} at row {at}: {why}", path.display()));
                         }
@@ -174,6 +182,12 @@ fn a_cut_off_at_the_loop_and_the_end_of_real_rips() {
         );
     }
 
+    println!(
+        "slowest cut_offs: {:.1} ms on {} ({} rows)",
+        slowest.0.as_secs_f64() * 1000.0,
+        slowest.1,
+        slowest.2
+    );
     for failure in failures.iter().take(20) {
         println!("FAILED {failure}");
     }
