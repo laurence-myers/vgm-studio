@@ -308,6 +308,40 @@ pub unsafe extern "C" fn vgmsw_set_chip_trim(
     player::set_chip_trim(kind, instance, percent);
 }
 
+/// Writes registers of one chip instance now, in order, wherever the song has
+/// got to: a note keyed by hand. `writes` is `len` bytes of little-endian `u16`
+/// triples -- port, address, data -- and a trailing partial triple is ignored.
+/// `slug` names the chip, e.g. `ymf262`.
+///
+/// # Safety
+/// Both `(ptr, len)` pairs must describe valid initialised buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgmsw_write_live(
+    slug_ptr: *const u8,
+    slug_len: usize,
+    instance: u8,
+    writes_ptr: *const u8,
+    writes_len: usize,
+) {
+    // Safety: the host passes a valid slug and a `writes_len`-byte buffer.
+    let Some(kind) = (unsafe { text(slug_ptr, slug_len) }).and_then(ChipKind::from_slug) else {
+        return;
+    };
+    let raw = unsafe { bytes(writes_ptr, writes_len) };
+    let word = |pair: &[u8]| u16::from_le_bytes([pair[0], pair[1]]);
+    let writes: Vec<(u8, u16, u16)> = raw
+        .chunks_exact(6)
+        .map(|triple| {
+            (
+                word(&triple[0..2]) as u8,
+                word(&triple[2..4]),
+                word(&triple[4..6]),
+            )
+        })
+        .collect();
+    player::write_live(kind, instance, &writes);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn vgmsw_position_frames() -> f64 {
     player::position_frames()

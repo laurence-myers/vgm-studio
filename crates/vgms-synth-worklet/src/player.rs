@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use vgms_core::OplType;
 use vgms_core::vgm::ChipKind;
+use vgms_core::vgm::stream::ChipTarget;
 use vgms_synth::resample::ResampleMode;
-use vgms_synth::vgm_engine::VgmEngine;
+use vgms_synth::vgm_engine::{LiveWrite, VgmEngine};
 use vgms_synth::{
     AudioSource, BoostLimiter, ChipMuting, ChipPanning, ChipTrims, CoreRegistry, LoopConfig,
     LoopCount, Muting, Panning, Position, opl_chip_muting, opl_chip_panning,
@@ -172,6 +173,11 @@ pub(crate) fn set_chip_pan(kind: ChipKind, instance: u8, pans: Vec<i16>) {
 pub(crate) fn set_chip_trim(kind: ChipKind, instance: u8, percent: u8) {
     with_player((), |player| player.set_chip_trim(kind, instance, percent));
 }
+/// Writes registers of one chip instance now, in order: each of `writes` is a
+/// `(port, addr, data)`. A note keyed by hand, wherever the song has got to.
+pub(crate) fn write_live(kind: ChipKind, instance: u8, writes: &[(u8, u16, u16)]) {
+    with_player((), |player| player.write_live(kind, instance, writes));
+}
 pub(crate) fn position_frames() -> f64 {
     with_player(0.0, |player| {
         player.engine.position().frames_rendered as f64
@@ -291,6 +297,20 @@ impl WebPlayer {
     fn set_chip_trim(&mut self, kind: ChipKind, instance: u8, percent: u8) {
         self.chip_trims.set(kind, instance, percent);
         self.engine.set_chip_trims(self.chip_trims.clone());
+    }
+
+    fn write_live(&mut self, kind: ChipKind, instance: u8, writes: &[(u8, u16, u16)]) {
+        for &(port, addr, data) in writes {
+            self.engine.write_live(LiveWrite {
+                target: ChipTarget {
+                    kind,
+                    instance,
+                    port,
+                },
+                addr,
+                data,
+            });
+        }
     }
 
     /// The loudest post-limiter peak on `channel` (0 = left, else right) since the
@@ -429,6 +449,11 @@ impl Engine {
         // kind, so the OPL device's trim reaches its voice here too.
         self.inner.set_trims(trims);
     }
+
+    fn write_live(&mut self, write: LiveWrite) {
+        // On both arms, as the native engine does: the write names its chip.
+        self.inner.write_live(write);
+    }
 }
 
 /// Builds a [`LoopCount`] from the ABI's `(tag, times)` pair: tag `0` is
@@ -551,6 +576,49 @@ mod tests {
         assert!(
             render_peak(&mut player, 48_000) > 0.01,
             "and it sounds again"
+        );
+    }
+
+    /// The keyboard's bed is silence until a note is keyed into it by hand --
+    /// through a real core, so this is the whole road from a key to a sound.
+    #[test]
+    fn a_note_keyed_live_sounds_and_dies_away_once_let_go() {
+        use vgms_core::opl_patch::live::{LiveVoices, RegWrite, keyboard_bed_vgm};
+        use vgms_core::opl_patch::{Operator, OplPatch, PatchKind};
+
+        install_once();
+        let bed = keyboard_bed_vgm("keyboard.vgm").expect("the bed assembles");
+        let mut player =
+            WebPlayer::new(AudioSource::Vgm(Arc::new(bed)), 48_000, ResampleMode::Sinc)
+                .expect("the bed builds a player");
+        assert!(render_peak(&mut player, 4800) < 1e-4, "the bed is silent");
+
+        // A sustained voice with the fastest release there is.
+        let mut patch = OplPatch::blank(PatchKind::TwoOp);
+        patch.ops[0] = Operator::from_bytes([0x21, 0x1A, 0xF2, 0x53, 0x00]);
+        patch.ops[1] = Operator::from_bytes([0x21, 0x00, 0xF3, 0x7F, 0x00]);
+        patch.fb_conn = [0x08, 0];
+        let key = |player: &mut WebPlayer, writes: Vec<RegWrite>| {
+            let triples: Vec<(u8, u16, u16)> = writes
+                .iter()
+                .map(|write| (write.port, u16::from(write.reg), u16::from(write.value)))
+                .collect();
+            player.write_live(ChipKind::Ymf262, 0, &triples);
+        };
+
+        let mut voices = LiveVoices::new();
+        key(&mut player, voices.note_on(&patch, 69, 0));
+        assert!(render_peak(&mut player, 9600) > 0.01, "the note sounds");
+        assert!(
+            render_peak(&mut player, 48_000) > 0.01,
+            "and holds for as long as the key does"
+        );
+
+        key(&mut player, voices.note_off(69));
+        render_peak(&mut player, 24_000);
+        assert!(
+            render_peak(&mut player, 4800) < 1e-3,
+            "and dies away once it is let go"
         );
     }
 

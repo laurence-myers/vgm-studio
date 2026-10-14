@@ -213,6 +213,20 @@ class VgmsEngineProcessor extends AudioWorkletProcessor {
           this.ex.vgmsw_set_chip_trim(ptr, len, data.instance & 0xff, data.percent & 0xff),
         );
         break;
+      case "writeLive": {
+        // Register writes to make now -- a note keyed by hand -- as u16 triples
+        // of port, address, data. Dropped while paused: nothing renders them,
+        // and they would otherwise sound, stale, on the next play.
+        if (!this.playing) break;
+        const words = new Uint16Array(data.writes);
+        const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
+        this._withString(data.slug, (slugPtr, slugLen) =>
+          this._withBytes(bytes, (writesPtr, writesLen) =>
+            this.ex.vgmsw_write_live(slugPtr, slugLen, data.instance & 0xff, writesPtr, writesLen),
+          ),
+        );
+        break;
+      }
       default:
         break;
     }

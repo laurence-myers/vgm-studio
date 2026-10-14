@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use vgms_core::config::AudioConfig;
 use vgms_pack_archive::PackArchive;
 use vgms_synth::{
-    AudioSource, ChipMuting, ChipPanning, ChipTrims, LoopConfig, Muting, Panning, Position,
+    AudioSource, ChipMuting, ChipPanning, ChipTrims, LiveWrite, LoopConfig, Muting, Panning,
+    Position,
 };
 
 pub use vgms_core::config::ConfigStore;
@@ -140,6 +141,20 @@ pub trait FileService {
     fn poll_picked_image(&mut self) -> Option<Result<PickedFile, String>> {
         None
     }
+
+    /// Opens a picker for an instrument file (`.opli`) to load into the
+    /// Instruments dialog's selected slot.
+    ///
+    /// On a channel of its own, like [`Self::pick_image`]: a picked instrument
+    /// must never be mistaken for a song to open. Required rather than
+    /// defaulted, because every platform can pick a file, and a service that
+    /// forgot would answer the button with nothing.
+    fn pick_instrument(&mut self);
+
+    /// The file from the most recent [`Self::pick_instrument`], or an error to
+    /// show. `None` while nothing has arrived (including after a dismissed
+    /// picker).
+    fn poll_picked_instrument(&mut self) -> Option<Result<PickedFile, String>>;
 
     /// Removes `path` from disk (a pack `Delete` mutation).
     ///
@@ -481,6 +496,25 @@ pub trait AudioService {
     /// empty or reaches past the song is ignored by the engine, so playback
     /// simply does not loop.
     fn set_loop(&mut self, config: Option<LoopConfig>);
+
+    /// Writes chip registers now, in order, wherever playback has got to --
+    /// how the Instruments dialog's keyboard keys a note into a stream that
+    /// has no row for it.
+    ///
+    /// Only while playing: a backend that is paused or holds nothing drops
+    /// them, since a note keyed into silence is not owed later. Nothing is
+    /// remembered across a seek, a rewind or a load.
+    ///
+    /// Returns whether they were taken. All of them or none: `false` means
+    /// the chip got none of it, and whoever keeps account of what the chip
+    /// holds must not count on any. `true` is the backend's word that they
+    /// are on their way to a stream it believes is running, not that the chip
+    /// has them yet.
+    ///
+    /// Required, for the reason on [`set_chip_muting`](Self::set_chip_muting):
+    /// defaulted, a forwarding wrapper would swallow every note in silence.
+    #[must_use]
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool;
 
     fn is_playing(&self) -> bool;
 

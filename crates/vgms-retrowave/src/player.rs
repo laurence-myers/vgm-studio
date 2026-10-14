@@ -27,8 +27,8 @@ use std::{
 
 use vgms_core::{OplType, VgmFile};
 use vgms_synth::{
-    ChipMuting, ChipPanning, LoopConfig, Muting, NATIVE_SAMPLE_RATE, Panning, Position, VgmEngine,
-    opl::OplChip, opl_chip_muting, opl_chip_panning, opl_hardware_core,
+    ChipMuting, ChipPanning, LiveWrite, LoopConfig, Muting, NATIVE_SAMPLE_RATE, Panning, Position,
+    VgmEngine, opl::OplChip, opl_chip_muting, opl_chip_panning, opl_hardware_core,
 };
 
 use crate::{chip::SerialOpl3Chip, device::Device};
@@ -151,6 +151,8 @@ enum Command {
     SetPanning(Panning),
     SetChipPanning(ChipPanning),
     SetLoop(Option<LoopConfig>),
+    /// Register writes to make now, in order: a note keyed by hand.
+    WriteLive(Vec<LiveWrite>),
 }
 
 /// Playback state the pump publishes for the UI thread to poll.
@@ -267,6 +269,16 @@ impl RetroWaveAudio {
     /// Sets (or clears) the region playback loops over.
     pub fn set_loop(&mut self, config: Option<LoopConfig>) {
         self.send(Command::SetLoop(config));
+    }
+
+    /// Writes chip registers now, in order, wherever the song has got to: a
+    /// note keyed by hand. Dropped while paused -- the pump drains its queue
+    /// even then, and a real chip would sound a note that was meant for
+    /// nothing.
+    pub fn write_live(&mut self, writes: Vec<LiveWrite>) {
+        if !writes.is_empty() {
+            self.send(Command::WriteLive(writes));
+        }
     }
 
     /// The rate the engine steps at: always the OPL's native rate, since no
@@ -453,6 +465,16 @@ fn pump_loop(
                     }
                 }
                 Command::SetLoop(config) => engine.set_loop(config),
+                // Through the engine, so they take the same road to the wire
+                // as the song's own writes -- the gate, the shadow, the next
+                // flush. Only while playing: see `write_live`.
+                Command::WriteLive(writes) => {
+                    if playing {
+                        for write in writes {
+                            engine.write_live(write);
+                        }
+                    }
+                }
             }
         }
 
@@ -838,6 +860,87 @@ mod tests {
             audio.take_error().is_some(),
             "the failure should be reported"
         );
+    }
+
+    /// Everything written, decoded and in order, up to the write `last` -- or
+    /// up to `limit`, if it never comes.
+    ///
+    /// For a write that must arrive. It waits on the write and not on the
+    /// clock, so a runner that stalls makes the test slow rather than wrong;
+    /// the limit is only how long a failure takes.
+    fn writes_up_to(
+        rx: &std::sync::mpsc::Receiver<(Instant, Vec<u8>)>,
+        last: (crate::Bank, u8, u8),
+        limit: Duration,
+    ) -> Vec<(crate::Bank, u8, u8)> {
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        loop {
+            let writes = crate::protocol::decode_writes(&bytes);
+            if writes.contains(&last) {
+                return writes;
+            }
+            let Some(left) = limit.checked_sub(started.elapsed()) else {
+                return writes;
+            };
+            match rx.recv_timeout(left) {
+                Ok((_, chunk)) => bytes.extend_from_slice(&chunk),
+                Err(_) => return writes,
+            }
+        }
+    }
+
+    /// A note keyed by hand reaches the board while the pump is playing. While
+    /// it is paused the write is dropped, not kept: the pump drains its queue
+    /// even then, and a real chip would sound a note meant for nothing -- or
+    /// sound it, stale, on the next play.
+    ///
+    /// Told by order, not by time. The pump takes its commands in the order
+    /// they were sent, so once a later write is on the wire an earlier one has
+    /// been dealt with, however long either took. Three notes on three
+    /// channels: one keyed while paused, one once playing, and a third behind
+    /// that to mark the end. When the third arrives the second must have, and
+    /// the first must not -- neither when it was keyed nor owed since.
+    #[test]
+    fn a_live_write_reaches_the_chip_only_while_playing() {
+        use vgms_core::vgm::stream::ChipTarget;
+
+        let key_on = |channel: u8| (crate::Bank::Zero, 0xB0 + channel, 0x31);
+        let live = |channel: u8| {
+            vec![LiveWrite {
+                target: ChipTarget {
+                    kind: ChipKind::Ymf262,
+                    instance: 0,
+                    port: 0,
+                },
+                addr: 0xB0 + u16::from(channel),
+                data: 0x31,
+            }]
+        };
+        // The song a keyboard plays into: OPL3 mode on, and nothing else.
+        let bed = vgms_core::opl_patch::live::keyboard_bed_vgm("keyboard.vgm").expect("a bed");
+        let (tx, rx) = channel();
+        let mut audio = audio(device_with(tx), (Arc::new(bed), None));
+
+        audio.write_live(live(0));
+        audio.play();
+        audio.write_live(live(1));
+        audio.write_live(live(2));
+        let writes = writes_up_to(&rx, key_on(2), Duration::from_secs(30));
+        assert!(
+            writes.contains(&key_on(2)),
+            "a playing pump should key the last note, got {writes:02X?}"
+        );
+        assert!(
+            writes.contains(&key_on(1)),
+            "and the one before it, got {writes:02X?}"
+        );
+        assert!(
+            !writes.contains(&key_on(0)),
+            "a paused pump must not key the chip, nor owe it the note once it plays, \
+             got {writes:02X?}"
+        );
+        drop(audio);
     }
 
     /// A native OPL VGM (the `None` arm) plays its own command stream to the

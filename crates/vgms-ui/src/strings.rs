@@ -107,6 +107,9 @@ pub(crate) const APP_STATUS_NO_RENDERABLE_TRACKS: &str = "No tracks this app can
 pub(crate) const APP_STATUS_STILL_SCANNING: &str = "Still scanning volumes...";
 pub(crate) const APP_STATUS_MODIFIERS_NOOP: &str =
     "Volume modifiers: nothing to change (scan volumes first).";
+pub(crate) const APP_STATUS_MODIFIERS_NONE_APPLIED: &str =
+    "Volume modifiers: nothing applied (see the alert).";
+pub(crate) const APP_MODIFIERS_REFUSED_TITLE: &str = "Volume modifier not applied";
 pub(crate) const APP_STATUS_DATE_CONVERTED: &str = "Converted the pack date to hyphens.";
 pub(crate) const APP_STATUS_NO_DATES: &str = "No slash-separated dates to convert.";
 pub(crate) const APP_STATUS_NAMES_MATCH: &str = "Every file name already matches its tag.";
@@ -144,6 +147,7 @@ pub(crate) const APP_CONFIRM_PACK_CLOSE_BODY: &str =
 pub(crate) const APP_CONFIRM_EXPORT_TITLE: &str = "Export anyway?";
 pub(crate) const APP_CONFIRM_DELETE_SCREENSHOT_TITLE: &str = "Delete screenshot?";
 
+pub(crate) const APP_VGM_FIELDS_REFUSED_TITLE: &str = "VGM version not applied";
 pub(crate) const APP_LOOP_CLEARED_TITLE: &str = "Loop point cleared";
 pub(crate) const APP_LOOP_CLEARED_BODY: &str =
     "The loop start was past the end of the song and has been cleared.";
@@ -392,6 +396,30 @@ pub(crate) fn app_status_loop_candidates(count: impl std::fmt::Display) -> Strin
     format!("Found {count} loop candidate(s).")
 }
 
+/// The status after the VGM header dialog restamped the file's version.
+pub(crate) fn app_status_vgm_version_changed(now: &str, was: &str) -> String {
+    format!("Updated VGM metadata: now v{now} (was v{was}).")
+}
+
+/// The alert when the VGM header dialog's version, or room for its loop counts
+/// and volume modifier, could not be given.
+pub(crate) fn app_vgm_fields_refused(why: &str) -> String {
+    format!(
+        "The VGM version, loop base, loop modifier and volume modifier were left \
+         unchanged: {why}. The loop points were still applied."
+    )
+}
+
+/// The alert for tracks Apply Suggested Modifiers left unchanged: one line per
+/// track, with why.
+pub(crate) fn app_modifiers_refused(refused: &[(String, String)]) -> String {
+    let lines: Vec<String> = refused
+        .iter()
+        .map(|(track, why)| format!("{track}: {why}"))
+        .collect();
+    format!("These tracks were left unchanged:\n{}", lines.join("\n"))
+}
+
 pub(crate) fn app_status_scanned_volumes(count: impl std::fmt::Display) -> String {
     format!("Scanned {count} track volume(s).")
 }
@@ -613,6 +641,11 @@ pub(crate) const SETTINGS_DEVICE_HOVER: &str =
     "The board's serial port. Recognised boards are matched by USB ID.";
 pub(crate) const SETTINGS_RESAMPLING_HOVER: &str = "How non-OPL chips are resampled. Sinc is \
      band-limited and accurate; linear is aliased but crunchy.";
+pub(crate) const SETTINGS_PEAK_RESAMPLING_HOVER: &str = "How a song is rendered to measure its peak \
+     volume (Match, Measure, Scan Volumes). Linear is fast but can read up to \
+     2 dB under what a sinc render peaks at, so the default keeps 2 dB of \
+     headroom back from the gain it suggests. Sinc is slower; same as playback \
+     measures what you hear.";
 pub(crate) const SETTINGS_OPTIMIZER_HOVER: &str = "Which optimiser shrinks a VGM on Edit > Optimize and pack export. \
      Automatic drops redundant writes with the built-in pass -- only ever \
      writes no core can hear, so chips with a cycle-accurate core keep every \
@@ -762,8 +795,218 @@ pub(crate) fn find_loop_quality_help(shape: &str, match_len: usize) -> String {
 }
 
 // ============================================================================
+// dialogs/instruments.rs
+// ============================================================================
+
+pub(crate) const INSTRUMENTS_NONE: &str = "This song keys no notes, so it has no instruments.";
+pub(crate) const INSTRUMENTS_INTRO: &str = "An instrument is a voice's operator settings at key-on. \
+     Volume is velocity, not part of it.";
+pub(crate) const INSTRUMENTS_LEVEL_HOVER: &str =
+    "Carrier level of its notes, loudest to quietest. 0 is loudest; each step is 0.75 dB.";
+pub(crate) const INSTRUMENTS_MERGE_CAPTION: &str = "Treat modulator level as volume";
+pub(crate) const INSTRUMENTS_MERGE_HOVER: &str = "Folds instruments that differ only in modulator level, for drivers that scale it \
+     with velocity. Re-reads the song: unapplied edits are lost.";
+pub(crate) const INSTRUMENTS_FIELD_MUTATED: &str = "The song changes this mid-note.";
+pub(crate) const INSTRUMENTS_MASKED_WAVEFORM: &str =
+    "The chip's mode masked the waveform the song asked for; shown as heard.";
+pub(crate) const INSTRUMENTS_ASSUMED_DEFAULTS: &str =
+    "Some registers were never written; they read as zero.";
+pub(crate) const INSTRUMENTS_FEEDBACK_HOVER: &str =
+    "Feedback: how much operator 1 modulates itself.";
+pub(crate) const INSTRUMENTS_ALGORITHM_HOVER: &str = "How the operators are wired. Each row is a chain, each operator modulating the next; \
+     the lit ones are heard. Click for the next, right-click for the one before.";
+pub(crate) const INSTRUMENTS_ENVELOPE_HOVER: &str =
+    "The envelope the knobs below make. The dotted line is the key-off.";
+pub(crate) const INSTRUMENTS_KEYBOARD_CAPTION: &str = "Typing keyboard";
+pub(crate) const INSTRUMENTS_KEYBOARD_HOVER: &str = "Play this instrument, as edited, from the keyboard. Z X C V B N M and Q W E R T Y U \
+     are C to B, an octave apart; the rows above them are the sharps.";
+pub(crate) const INSTRUMENTS_OCTAVE_HOVER: &str =
+    "The octave of the Z row. 4 puts middle C on Z; the Q row is an octave higher.";
+
+/// What one knob or switch of an operator's panel does, for its hover.
+pub(crate) fn instruments_field_hover(field: vgms_core::opl_patch::OpField) -> &'static str {
+    use vgms_core::opl_patch::OpField;
+    match field {
+        OpField::Tremolo => "Tremolo: the chip's own, a slow swell in volume.",
+        OpField::Vibrato => "Vibrato: the chip's own, a slow waver in pitch.",
+        OpField::Sustain => "Sustain: hold at the sustain level while the key is down.",
+        OpField::Ksr => "Key scale rate: a shorter envelope the higher the note.",
+        OpField::Multiplier => "Frequency multiplier. 0 is half the note's pitch.",
+        OpField::KeyScaleLevel => "Key scale level: quieter the higher the note.",
+        OpField::Level => "Output level. 0 is loudest; each step is 0.75 dB quieter.",
+        OpField::Attack => "Attack rate. 15 is instant; 0 never sounds.",
+        OpField::Decay => "Decay rate, down to the sustain level. 0 holds the peak.",
+        OpField::SustainLevel => "Sustain level. 0 is the peak; each step is 3 dB quieter.",
+        OpField::Release => "Release rate, after the key-off. 0 rings on.",
+        OpField::Waveform => "Waveform.",
+    }
+}
+pub(crate) const INSTRUMENTS_AUDITION_HOVER: &str =
+    "Play one note, as edited, at the pitch the song plays it.";
+pub(crate) const INSTRUMENTS_RESET_HOVER: &str = "Undo this instrument's edits.";
+pub(crate) const INSTRUMENTS_EXPORT_HOVER: &str =
+    "Save this instrument, as edited, in the chosen format.";
+pub(crate) const INSTRUMENTS_EXPORT_FORMAT_HOVER: &str = "OPLI: ADLplug, discoDSP OPL, OPL3 Bank Editor. \
+     Furnace: also carries the macro, at Furnace's 60 Hz tick.";
+pub(crate) const INSTRUMENTS_EXPORT_ALL_HOVER: &str = "Save every instrument, as edited, as one WOPL bank: melodic in order of appearance, \
+     drums at their General MIDI keys.";
+pub(crate) const APP_STATUS_INSTRUMENTS_OPL_ONLY: &str =
+    "Instruments are read from OPL2 and OPL3 songs only.";
+pub(crate) const INSTRUMENTS_APPLY_HOVER: &str = "Rewrite every note of each edited instrument. \
+     Volume and mid-note changes keep their shape. Undoable.";
+pub(crate) const INSTRUMENTS_REPLACE_HOVER: &str =
+    "Load an OPLI file over this instrument. It must be the same kind of voice.";
+pub(crate) const INSTRUMENTS_DRO_CONVERTS: &str = "Applying an edit turns this song into a VGM.";
+pub(crate) const INSTRUMENTS_MOTION_HOVER: &str = "Register changes while a note is held. A macro is what nearly every note does at the \
+     same tick; the rest is performance.";
+pub(crate) const INSTRUMENTS_MACRO_LEVEL_HOVER: &str =
+    "Level change from the note's own: positive is quieter, 0.75 dB a step.";
+pub(crate) const INSTRUMENTS_MACRO_VALUE_HOVER: &str = "The value the field takes at this step.";
+
+pub(crate) fn instruments_macro(carriers: usize, notes: usize, tick_ms: f64) -> String {
+    format!("Macro on {carriers} of {notes} notes. Tick: {tick_ms:.1} ms.")
+}
+pub(crate) fn instruments_lfo(
+    kind: vgms_core::opl_patch::macros::LfoKind,
+    notes: usize,
+    depth: u16,
+    period_ticks: u32,
+    period_ms: u32,
+) -> String {
+    use vgms_core::opl_patch::macros::LfoKind;
+    let unit = match kind {
+        LfoKind::Vibrato => "F-number units",
+        LfoKind::Tremolo => "level steps",
+    };
+    let notes = if notes == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{notes} notes")
+    };
+    format!(
+        "Software {} on {notes}: {depth} {unit} deep, every {period_ticks} ticks ({period_ms} ms).",
+        kind.name()
+    )
+}
+pub(crate) fn instruments_loose_notes(notes: usize) -> String {
+    if notes == 1 {
+        "1 note has changes of its own.".to_owned()
+    } else {
+        format!("{notes} notes have changes of their own.")
+    }
+}
+pub(crate) const APP_STATUS_INSTRUMENTS_UNCHANGED: &str =
+    "The edits change nothing the song plays.";
+pub(crate) const APP_INSTRUMENTS_APPLIED_TITLE: &str = "Instruments applied";
+
+pub(crate) fn instruments_edit_mutated(fields: &str) -> String {
+    format!("The song also changes {fields} mid-note, so that edit will not hold for a whole note.")
+}
+pub(crate) fn instruments_wrong_kind(found: &str, wanted: &str) -> String {
+    format!("That file holds a {found} instrument; this one is a {wanted} voice.")
+}
+pub(crate) fn app_status_instruments_applied(
+    instruments: usize,
+    notes: usize,
+    rewritten: usize,
+    injected: usize,
+) -> String {
+    let instruments = if instruments == 1 {
+        "1 instrument".to_owned()
+    } else {
+        format!("{instruments} instruments")
+    };
+    let added = match injected {
+        0 => String::new(),
+        n => format!(", {n} added"),
+    };
+    format!("Edited {instruments} across {notes} note(s): {rewritten} write(s) changed{added}.")
+}
+pub(crate) fn app_instruments_applied_caveats(
+    clamped: usize,
+    waveform_unavailable: bool,
+) -> String {
+    let mut lines = Vec::new();
+    if clamped > 0 {
+        lines.push(format!(
+            "{clamped} value(s) the song writes ran past the end of their range and were held \
+             there -- a fade or a quiet note that could not get any quieter, for instance."
+        ));
+    }
+    if waveform_unavailable {
+        lines.push(
+            "An edit asked for a waveform this chip does not have in the mode the song leaves \
+             it in; the nearest it has was written instead."
+                .to_owned(),
+        );
+    }
+    lines.join("\n\n")
+}
+/// `masked`: the file asked for a waveform the song's chip does not have, and
+/// what was loaded is what that chip makes of it.
+pub(crate) fn app_status_instrument_loaded(name: &str, masked: bool) -> String {
+    if masked {
+        format!(
+            "Loaded {name} over the selected instrument. \
+             It uses a waveform this chip lacks; the one the chip plays instead is shown."
+        )
+    } else {
+        format!("Loaded {name} over the selected instrument.")
+    }
+}
+pub(crate) fn app_instrument_not_loaded(name: &str, why: &str) -> String {
+    format!("{name} was not loaded.\n\n{why}")
+}
+
+pub(crate) fn instruments_summary(patches: usize, notes: usize) -> String {
+    let instruments = if patches == 1 {
+        "1 instrument".to_owned()
+    } else {
+        format!("{patches} instruments")
+    };
+    let notes = if notes == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{notes} notes")
+    };
+    format!("{instruments} in {notes}.")
+}
+pub(crate) fn instruments_families(families: usize, patches: usize) -> String {
+    let groups = if families == 1 {
+        "1 group".to_owned()
+    } else {
+        format!("{families} groups")
+    };
+    format!("{patches} of these form {groups} differing only in modulator level.")
+}
+pub(crate) fn instruments_mutated(notes: usize, fields: &str) -> String {
+    let notes = if notes == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{notes} notes")
+    };
+    format!("Changed mid-note on {notes}: {fields}.")
+}
+
+// ============================================================================
 // dialogs/vgm_metadata.rs
 // ============================================================================
+
+pub(crate) const VGM_METADATA_VERSION_HINT: &str = "The VGM version the file declares. Save restamps it; a version too old for \
+     the file's chips or commands cannot be chosen";
+
+/// The hover on a version the picker will not let the file be written as.
+pub(crate) fn vgm_metadata_version_blocked(why: &str) -> String {
+    format!("Not available: {why}")
+}
+
+/// The hover on a field the chosen version predates.
+pub(crate) fn vgm_metadata_field_needs(since: u32) -> String {
+    format!(
+        "Needs VGM v{} or later; saved as 0 at this version",
+        vgms_core::vgm::header::format_version(since)
+    )
+}
 
 pub(crate) const VGM_METADATA_MEASURE_HINT: &str =
     "Measure the song's peak and suggest a modifier that brings it to full scale";

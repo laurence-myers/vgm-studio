@@ -23,6 +23,15 @@ impl VgmStudioApp {
             .unwrap_or_default()
     }
 
+    /// How a peak measurement is made right now: the configured choice,
+    /// resolved against the playback mode (which "same as playback" follows).
+    /// An unknown spelling falls back to the default, as above.
+    pub(super) fn peak_method(&self) -> vgms_synth::PeakMethod {
+        vgms_synth::PeakResampling::from_slug(&self.config.audio.peak_resampling)
+            .unwrap_or_default()
+            .method(self.resample_mode())
+    }
+
     pub(super) fn audio_source(&self) -> Option<vgms_synth::AudioSource> {
         // `AudioSource` is `DocSource`; the OPL-first doc source is exactly what
         // this built by hand, now without cloning the file.
@@ -39,6 +48,11 @@ impl VgmStudioApp {
             .audio_source()
             .ok_or_else(|| "No song is loaded.".to_owned())?;
         self.audio.load(source, &self.config.audio)?;
+        // The song has the output again. An audition or a keyboard session
+        // that held it is over, however the song came to be played -- a media
+        // key reaches Play from behind the dialog that started one.
+        self.auditioning = false;
+        self.keyboard = None;
         self.push_muting();
         self.push_panning();
         self.push_trims();
@@ -223,6 +237,7 @@ impl VgmStudioApp {
             is_dro_v2: self.editor.dro_song().is_some_and(|song| {
                 song.file_type == SongFileType::Dro && song.file_version == DRO_FILE_V2
             }),
+            is_opl: self.editor.is_opl(),
             // Shown for an empty editor too, so the File menu looks as it always
             // has with nothing loaded; the click is gated by require_renderable.
             can_render: self.editor.capabilities().renderable || !self.editor.has_document(),

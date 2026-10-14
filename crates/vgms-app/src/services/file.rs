@@ -26,6 +26,9 @@ pub struct NativeFileService {
     /// A screenshot picked for the open pack, on its own channel so it is never
     /// mistaken for a song to open.
     picked_image: Option<Result<PickedFile, String>>,
+    /// An instrument file picked for the Instruments dialog, likewise on its own
+    /// channel.
+    picked_instrument: Option<Result<PickedFile, String>>,
     deleted: Option<Result<(), String>>,
     /// One outcome per `save`, oldest first: pack mode saves the description and
     /// the playlist back to back and correlates the outcomes by this order.
@@ -115,6 +118,28 @@ impl FileService for NativeFileService {
 
     fn poll_picked_image(&mut self) -> Option<Result<PickedFile, String>> {
         self.picked_image.take()
+    }
+
+    fn pick_instrument(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open instrument")
+            .add_filter("OPL3 instrument (*.opli)", &["opli"])
+            .pick_file()
+        else {
+            return; // dismissed; nothing to report
+        };
+        self.picked_instrument = Some(match fs::read(&path) {
+            Ok(bytes) => Ok(PickedFile {
+                name: file_name(&path),
+                path: Some(path),
+                bytes,
+            }),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        });
+    }
+
+    fn poll_picked_instrument(&mut self) -> Option<Result<PickedFile, String>> {
+        self.picked_instrument.take()
     }
 
     fn open_pack_archive(&mut self, name: String, bytes: Vec<u8>) {
@@ -376,6 +401,10 @@ fn save_filters(suggested_name: &str) -> &'static [(&'static str, &'static [&'st
         Some("txt") => &[("Text file (*.txt)", &["txt"])],
         Some("m3u") => &[("Playlist (*.m3u)", &["m3u"])],
         Some("wav") => &[("WAV audio (*.wav)", &["wav"])],
+        // The Instruments dialog's exports, in libADLMIDI's two formats.
+        Some("opli") => &[("OPL3 instrument (*.opli)", &["opli"])],
+        Some("wopl") => &[("OPL3 bank (*.wopl)", &["wopl"])],
+        Some("fui") => &[("Furnace instrument (*.fui)", &["fui"])],
         // A song is offered only its own format, so Save As cannot pick an
         // extension the already-serialised bytes don't match.
         Some("dro") => &[("DRO files (*.dro)", &["dro"])],
@@ -629,6 +658,10 @@ mod tests {
         assert_eq!(save_filters("Game.zip")[0].1.to_vec(), ["zip"]);
         // A rendered WAV is not a song, and must not be offered song filters.
         assert_eq!(save_filters("song.dro.wav")[0].1.to_vec(), ["wav"]);
+        // Nor is an exported instrument or bank.
+        assert_eq!(save_filters("Ins 001.opli")[0].1.to_vec(), ["opli"]);
+        assert_eq!(save_filters("song.wopl")[0].1.to_vec(), ["wopl"]);
+        assert_eq!(save_filters("Ins 001.fui")[0].1.to_vec(), ["fui"]);
     }
 
     /// The Save As format guard must not fire on a rendered WAV: `.wav` is not a

@@ -38,6 +38,11 @@
 //! rewrite.
 
 use vgms_core::Result;
+// Every gate that returns [`GateAction::Replace`] does so for a chip whose
+// register write carries its data in the final byte (the SN76489, the YM/OPL
+// family, the AY8910), which is the case this re-encoder covers. A future
+// exotic gate table (16-bit or non-trailing data) must extend it.
+use vgms_core::vgm::data::push_reencoded;
 use vgms_core::vgm::stream::END_OF_DATA;
 use vgms_core::vgm::{ChipKind, VgmCommand, VgmFile, channels_of};
 
@@ -244,19 +249,4 @@ fn push_wait_samples(out: &mut Vec<u8>, samples: u32) {
     }
     debug_assert!(samples <= 16, "a 0x8n wait is at most 15 samples");
     out.push(0x70 | ((samples as u8).saturating_sub(1) & 0x0F));
-}
-
-/// Re-emits a write command with only its data value replaced.
-///
-/// Every gate that returns [`GateAction::Replace`] does so for a chip whose
-/// register write carries its data in the final byte (the SN76489, the YM/OPL
-/// family, the AY8910), so this is the original command's bytes with that byte
-/// swapped -- no per-chip command encoder. A future exotic gate table (16-bit or
-/// non-trailing data) must extend this.
-fn push_reencoded(out: &mut Vec<u8>, raw: &[u8], new: u16) {
-    debug_assert!(new <= 0xFF, "a gated Replace value is a single byte");
-    debug_assert!(!raw.is_empty(), "a decoded write has at least an opcode");
-    let split = raw.len() - 1;
-    out.extend_from_slice(&raw[..split]);
-    out.push(new as u8);
 }

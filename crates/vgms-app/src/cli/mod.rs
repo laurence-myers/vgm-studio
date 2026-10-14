@@ -11,9 +11,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+pub mod instruments;
 pub mod optimize;
 pub mod play;
 pub mod render;
+pub mod replaygain;
 pub mod retrowave;
 pub mod split;
 pub mod volume;
@@ -29,6 +31,9 @@ pub use console::{attach_parent_console, silence_stdout};
     // Without this, clap names the command after the *package* (`vgms-app`),
     // which is not what the user typed.
     name = "vgmstudio",
+    // Without this, usage lines show argv[0]: `vgmstudio.exe`, or whatever the
+    // `vgmstudio.com` launcher passed on.
+    bin_name = "vgmstudio",
     version,
     about = "Edit, play, render, split and optimize DRO and VGM songs.",
     after_help = "Run with no arguments (or with just a file) to open the GUI.",
@@ -54,8 +59,15 @@ pub enum Command {
     Split(split::Args),
     /// Optimize a VGM: strip redundant writes and merge the delays left behind.
     Optimize(optimize::Args),
+    /// List the instruments an OPL2/OPL3 song plays, and export them as
+    /// libADLMIDI patches (.wopl, .opli).
+    Instruments(instruments::Args),
     /// Batch-apply a volume boost (the header Volume Modifier) to VGM files.
     Volume(volume::Args),
+    /// Level a folder of VGMs as one album: measure every track, then set each
+    /// header Volume Modifier from the loudest peak.
+    #[command(name = "replaygain")]
+    ReplayGain(replaygain::Args),
     /// List RetroWave OPL3 hardware and play a test chord on it.
     #[command(name = "retrowave-probe")]
     RetrowaveProbe(retrowave::Args),
@@ -90,7 +102,9 @@ pub fn run(command: Command) -> Result<()> {
         Command::Render(args) => render::run(&args),
         Command::Split(args) => split::run(&args),
         Command::Optimize(args) => optimize::run(&args),
+        Command::Instruments(args) => instruments::run(&args),
         Command::Volume(args) => volume::run(&args),
+        Command::ReplayGain(args) => replaygain::run(&args),
         Command::RetrowaveProbe(args) => retrowave::run(&args),
     }
 }
@@ -154,6 +168,39 @@ mod tests {
             panic!("expected an optimize command");
         };
         assert_eq!(args.output, Some(PathBuf::from("b.vgz")));
+        // instruments lists by default, and exports a bank unless told a format.
+        let Some(Command::Instruments(args)) =
+            Cli::try_parse_from(["vgmstudio", "instruments", "a.vgm"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected an instruments command");
+        };
+        assert_eq!(args.export, None);
+        assert!(!args.merge_modulator_level);
+        let Some(Command::Instruments(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "instruments",
+            "a.dro",
+            "--export",
+            "out",
+            "--format",
+            "opli",
+            "--list",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected an instruments command");
+        };
+        assert_eq!(args.export, Some(PathBuf::from("out")));
+        assert_eq!(args.format, instruments::Format::Opli);
+        assert!(args.list);
+        // A format with nowhere to export to is a mistake.
+        assert!(
+            Cli::try_parse_from(["vgmstudio", "instruments", "a.vgm", "--format", "opli"]).is_err(),
+            "--format needs --export"
+        );
         // The volume subcommand takes many files and a boost.
         let Some(Command::Volume(args)) =
             Cli::try_parse_from(["vgmstudio", "volume", "--boost", "2", "a.vgm", "b.vgz"])
@@ -164,6 +211,22 @@ mod tests {
         };
         assert_eq!(args.inputs.len(), 2);
         assert_eq!(args.boost, Some(2.0));
+        assert_eq!(args.old_versions, volume::OldVersions::Upgrade);
+        let Some(Command::Volume(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "volume",
+            "--old-versions",
+            "skip",
+            "--modifier",
+            "0x20",
+            "a.vgm",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected a volume command");
+        };
+        assert_eq!(args.old_versions, volume::OldVersions::Skip);
         // --boost and --modifier are mutually exclusive.
         assert!(
             Cli::try_parse_from([
@@ -177,6 +240,49 @@ mod tests {
             ])
             .is_err(),
             "boost and modifier cannot both be given"
+        );
+        // replaygain takes one folder, upgrading old files unless told to skip.
+        let Some(Command::ReplayGain(args)) =
+            Cli::try_parse_from(["vgmstudio", "replaygain", "pack"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected a replaygain command");
+        };
+        assert_eq!(args.folder, PathBuf::from("pack"));
+        assert_eq!(args.old_versions, volume::OldVersions::Upgrade);
+        let Some(Command::ReplayGain(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "replaygain",
+            "--old-versions",
+            "skip",
+            "--dry-run",
+            "pack",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected a replaygain command");
+        };
+        assert_eq!(args.old_versions, volume::OldVersions::Skip);
+        assert!(args.dry_run);
+        // With no flag the measurement follows the shared setting.
+        assert_eq!(args.peak_resampling, None);
+        let Some(Command::ReplayGain(args)) = Cli::try_parse_from([
+            "vgmstudio",
+            "replaygain",
+            "--peak-resampling",
+            "linear-headroom",
+            "pack",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected a replaygain command");
+        };
+        assert_eq!(
+            args.peak_resampling,
+            Some(replaygain::PeakResamplingArg::LinearHeadroom)
         );
         assert!(matches!(
             Cli::try_parse_from(["vgmstudio", "retrowave-probe"])

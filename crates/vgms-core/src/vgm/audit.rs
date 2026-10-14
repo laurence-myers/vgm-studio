@@ -462,6 +462,31 @@ mod tests {
         );
     }
 
+    /// A volume modifier written into a long v1.51 header is honoured there by
+    /// the reference players, so a file this app has just levelled in place
+    /// must not come straight back as under-claiming its version.
+    #[test]
+    fn a_volume_modifier_in_a_1_51_file_is_not_underclaimed() {
+        let mut bytes = vec![0u8; 0x80];
+        bytes[..4].copy_from_slice(crate::vgm::io::MAGIC);
+        put_u32(&mut bytes, offset::VERSION, 0x151);
+        put_u32(
+            &mut bytes,
+            offset::DATA_OFFSET,
+            (0x80 - offset::DATA_OFFSET) as u32,
+        );
+        put_u32(&mut bytes, ChipKind::Ym2612.clock_offset(), 7_670_454);
+        bytes[offset::VOLUME_MODIFIER] = 0x20;
+        put_u32(&mut bytes, offset::TOTAL_SAMPLES, 0);
+        bytes.push(END_OF_DATA);
+        let eof = bytes.len();
+        put_u32(&mut bytes, offset::EOF, (eof - offset::EOF) as u32);
+
+        let file = read(&bytes);
+        assert_eq!(file.header.volume_modifier(), 0x20);
+        assert!(audit(&file).is_empty(), "{:?}", audit(&file));
+    }
+
     /// Declaring more than is needed is not a finding: almost every file does,
     /// and a dialog that opens for almost every file is a dialog nobody reads.
     #[test]

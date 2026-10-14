@@ -67,6 +67,7 @@ enum SaveJob {
 pub struct WebFileService {
     picked: Picked,
     picked_image: Picked,
+    picked_instrument: Picked,
     saved: Rc<RefCell<VecDeque<SaveOutcome>>>,
     save_queue: Rc<RefCell<VecDeque<SaveJob>>>,
     save_busy: Rc<Cell<bool>>,
@@ -97,6 +98,7 @@ impl WebFileService {
         Self {
             picked: Rc::new(RefCell::new(None)),
             picked_image: Rc::new(RefCell::new(None)),
+            picked_instrument: Rc::new(RefCell::new(None)),
             saved: Rc::new(RefCell::new(VecDeque::new())),
             save_queue: Rc::new(RefCell::new(VecDeque::new())),
             save_busy: Rc::new(Cell::new(false)),
@@ -421,6 +423,18 @@ impl FileService for WebFileService {
 
     fn poll_picked_image(&mut self) -> Option<Result<PickedFile, String>> {
         self.picked_image.borrow_mut().take()
+    }
+
+    fn pick_instrument(&mut self) {
+        open_picker(
+            ".opli",
+            Rc::clone(&self.picked_instrument),
+            Rc::clone(&self.notify),
+        );
+    }
+
+    fn poll_picked_instrument(&mut self) -> Option<Result<PickedFile, String>> {
+        self.picked_instrument.borrow_mut().take()
     }
 
     fn delete(&mut self, path: PathBuf) {

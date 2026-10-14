@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use vgms_core::config::{AppConfig, OptimizerChoice, OutputBackend, SurfaceChoice, ThemeChoice};
 use vgms_core::vgm::ChipKind;
+use vgms_synth::PeakResampling;
 
 use crate::action::{Action, SettingsAction, UiAction};
 use crate::platform::HardwarePortInfo;
@@ -83,6 +84,9 @@ pub struct SettingsDialog {
     /// The resampling slug last auditioned live, so a change is previewed once.
     /// The resampling analogue of [`Self::previewed_cores`].
     previewed_resampling: String,
+    /// How a peak-volume measurement renders the song. Not auditioned -- it
+    /// only bites when something is measured -- so it saves with the rest.
+    peak_resampling: PeakResampling,
     /// Whether the "All chips" roster is unfolded. Collapsed by default while a
     /// song is open (its chips are up in "Current"); shown outright when nothing
     /// is loaded.
@@ -125,6 +129,10 @@ impl SettingsDialog {
             optimize_dac_runs: config.optimize_dac_runs,
             resampling: config.audio.resampling.clone(),
             previewed_resampling: config.audio.resampling.clone(),
+            // An unknown spelling shows as the default the measurement would
+            // fall back to, and saving then writes that.
+            peak_resampling: PeakResampling::from_slug(&config.audio.peak_resampling)
+                .unwrap_or_default(),
             retrowave_port: config.audio.retrowave_port.clone().unwrap_or_default(),
             ports,
             tab: SettingsTab::Output,
@@ -468,6 +476,27 @@ impl SettingsDialog {
                 });
                 ui.end_row();
 
+                // How Match, Measure, Scan Volumes and `replaygain` render a
+                // song to find its peak. Nothing to audition, so it saves with
+                // the rest.
+                ui.label("Peak measurement")
+                    .on_hover_text(crate::strings::SETTINGS_PEAK_RESAMPLING_HOVER);
+                ui.scope(|ui| {
+                    crate::theme::style_dropdown(ui, palette);
+                    egui::ComboBox::from_id_salt("settings-peak-resampling")
+                        .selected_text(peak_resampling_label(self.peak_resampling))
+                        .show_ui(ui, |ui| {
+                            for choice in PeakResampling::ALL {
+                                ui.selectable_value(
+                                    &mut self.peak_resampling,
+                                    choice,
+                                    peak_resampling_label(choice),
+                                );
+                            }
+                        });
+                });
+                ui.end_row();
+
                 // Which optimiser rewrites a VGM on Edit > Optimize and pack
                 // export. Not a live preview -- it only bites when a file is
                 // optimised -- so it saves with the rest rather than auditioning.
@@ -692,6 +721,7 @@ impl SettingsDialog {
         config.audio.bit_depth = self.bit_depth;
         config.audio.cores = self.cores.clone();
         config.audio.resampling = self.resampling.clone();
+        config.audio.peak_resampling = self.peak_resampling.slug().to_owned();
         config.optimizer = self.optimizer;
         config.optimize_sample_roms = self.optimize_sample_roms;
         config.optimize_dac_runs = self.optimize_dac_runs;
@@ -761,6 +791,16 @@ fn resampling_label(slug: &str) -> &'static str {
     match vgms_synth::resample::ResampleMode::from_slug(slug).unwrap_or_default() {
         vgms_synth::resample::ResampleMode::Linear => RESAMPLING_LINEAR,
         vgms_synth::resample::ResampleMode::Sinc => RESAMPLING_SINC,
+    }
+}
+
+/// A peak-measurement choice, spelled for humans.
+fn peak_resampling_label(choice: PeakResampling) -> &'static str {
+    match choice {
+        PeakResampling::Linear => "Linear",
+        PeakResampling::LinearHeadroom => "Linear + 2 dB headroom",
+        PeakResampling::Sinc => "Sinc",
+        PeakResampling::Playback => "Same as playback",
     }
 }
 
@@ -986,6 +1026,31 @@ mod tests {
             panic!("expected the settings to be applied");
         };
         assert_eq!(saved.audio.machine_speed, Some(2.5));
+    }
+
+    #[test]
+    fn the_peak_measurement_choice_reaches_the_saved_config() {
+        let mut dialog = SettingsDialog::new(&AppConfig::default(), Vec::new());
+        assert_eq!(
+            dialog.peak_resampling,
+            PeakResampling::LinearHeadroom,
+            "linear with headroom by default"
+        );
+        dialog.peak_resampling = PeakResampling::Playback;
+
+        let mut actions = Vec::new();
+        assert!(dialog.save(&mut actions));
+        let Some(Action::Settings(SettingsAction::Apply(saved))) = actions.pop() else {
+            panic!("expected the settings to be applied");
+        };
+        assert_eq!(saved.audio.peak_resampling, "playback");
+
+        // A spelling this build does not know shows as the default it will be
+        // measured with.
+        let mut config = AppConfig::default();
+        config.audio.peak_resampling = "cubic".to_owned();
+        let dialog = SettingsDialog::new(&config, Vec::new());
+        assert_eq!(dialog.peak_resampling, PeakResampling::LinearHeadroom);
     }
 
     /// An unset port means "find one at load time", not a port named "".

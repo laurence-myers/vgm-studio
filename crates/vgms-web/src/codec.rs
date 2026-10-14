@@ -23,8 +23,8 @@ use vgms_core::vgm::ChipKind;
 use vgms_core::{DroSong, VgmFile};
 use vgms_synth::resample::ResampleMode;
 use vgms_synth::{
-    AudioSource, ChipMuting, ChipPanning, CoreChoices, LoopConfig, LoopCount, Peak, SplitFormat,
-    VgmRenderMix, VgmSplitOptions, WaveformBucket,
+    AudioSource, ChipMuting, ChipPanning, CoreChoices, LoopConfig, LoopCount, Peak, PeakMethod,
+    SplitFormat, VgmRenderMix, VgmSplitOptions, WaveformBucket,
 };
 use vgms_ui::tasks::{
     LoopSearchSource, SplitFiles, SplitSource, SplitTaskSource, TaskResult, WavSource,
@@ -213,6 +213,7 @@ fn write_config(writer: &mut Writer, config: &AudioConfig) {
         writer.str(name);
     }
     writer.str(&config.resampling);
+    writer.str(&config.peak_resampling);
     match &config.retrowave_port {
         Some(port) => {
             writer.u8(1);
@@ -236,6 +237,7 @@ fn read_config(reader: &mut Reader) -> Result<AudioConfig> {
         cores.insert(slot, name);
     }
     let resampling = reader.str("cfg.resampling")?;
+    let peak_resampling = reader.str("cfg.peak_resampling")?;
     let retrowave_port = match reader.u8("cfg.port.tag")? {
         0 => None,
         1 => Some(reader.str("cfg.port")?),
@@ -249,6 +251,7 @@ fn read_config(reader: &mut Reader) -> Result<AudioConfig> {
         frequency,
         cores,
         resampling,
+        peak_resampling,
         retrowave_port,
         // Not carried over the wire: the worklet renders, it never shows the
         // picker's speed estimates, and measurement is native-only anyway.
@@ -334,6 +337,18 @@ fn read_resample(reader: &mut Reader) -> Result<ResampleMode> {
         1 => Ok(ResampleMode::Linear),
         other => Err(CodecError::Tag("resample", other)),
     }
+}
+
+fn write_peak_method(writer: &mut Writer, method: PeakMethod) {
+    write_resample(writer, method.resampling);
+    writer.f32(method.headroom_db);
+}
+
+fn read_peak_method(reader: &mut Reader) -> Result<PeakMethod> {
+    Ok(PeakMethod {
+        resampling: read_resample(reader)?,
+        headroom_db: reader.f32("peak-method.headroom")?,
+    })
 }
 
 /// A chip is identified on the wire by its slug -- the same stable string the
@@ -544,17 +559,17 @@ pub fn encode_request(request: &TaskRequest) -> Result<Vec<u8>> {
         TaskRequest::VolumeScan {
             source,
             sample_rate,
-            resampling,
+            method,
         } => {
             writer.u8(4);
             write_audio_source(&mut writer, source)?;
             writer.u32(*sample_rate);
-            write_resample(&mut writer, *resampling);
+            write_peak_method(&mut writer, *method);
         }
         TaskRequest::PackVolumeScan {
             tracks,
             sample_rate,
-            resampling,
+            method,
         } => {
             writer.u8(5);
             writer.u32(tracks.len() as u32);
@@ -563,7 +578,7 @@ pub fn encode_request(request: &TaskRequest) -> Result<Vec<u8>> {
                 write_audio_source(&mut writer, source)?;
             }
             writer.u32(*sample_rate);
-            write_resample(&mut writer, *resampling);
+            write_peak_method(&mut writer, *method);
         }
         TaskRequest::LoopSearch {
             source,
@@ -658,7 +673,7 @@ pub fn decode_request(input: &[u8]) -> Result<TaskRequest> {
         4 => TaskRequest::VolumeScan {
             source: read_audio_source(&mut reader)?,
             sample_rate: reader.u32("sample_rate")?,
-            resampling: read_resample(&mut reader)?,
+            method: read_peak_method(&mut reader)?,
         },
         5 => {
             let count = reader.u32("tracks.len")? as usize;
@@ -671,7 +686,7 @@ pub fn decode_request(input: &[u8]) -> Result<TaskRequest> {
             TaskRequest::PackVolumeScan {
                 tracks,
                 sample_rate: reader.u32("sample_rate")?,
-                resampling: read_resample(&mut reader)?,
+                method: read_peak_method(&mut reader)?,
             }
         }
         6 => {
@@ -714,12 +729,14 @@ fn read_named_files(reader: &mut Reader) -> Result<Vec<(String, Vec<u8>)>> {
 fn write_peak(writer: &mut Writer, peak: Peak) {
     writer.i16(peak.max_level);
     writer.bool(peak.clipped);
+    writer.f32(peak.headroom_db);
 }
 
 fn read_peak(reader: &mut Reader) -> Result<Peak> {
     Ok(Peak {
         max_level: reader.i16("peak.level")?,
         clipped: reader.bool("peak.clipped")?,
+        headroom_db: reader.f32("peak.headroom")?,
     })
 }
 
@@ -1037,6 +1054,7 @@ mod tests {
             frequency: 49_716,
             cores,
             resampling: "linear".to_owned(),
+            peak_resampling: "sinc".to_owned(),
             retrowave_port: Some("COM7".to_owned()),
             // Deliberately default: the codec does not carry it (see
             // `read_config`), so a non-default value could not round-trip.
@@ -1144,14 +1162,20 @@ mod tests {
             TaskRequest::VolumeScan {
                 source: AudioSource::Dro(sample_song()),
                 sample_rate: 48_000,
-                resampling: ResampleMode::Sinc,
+                method: PeakMethod {
+                    resampling: ResampleMode::Sinc,
+                    headroom_db: 2.0,
+                },
             },
             // A VGM-source scan, and a pack list with both arms, so the codec's
             // audio-source tag is exercised for VolumeScan too.
             TaskRequest::VolumeScan {
                 source: AudioSource::Vgm(sample_vgm()),
                 sample_rate: 44_100,
-                resampling: ResampleMode::Linear,
+                method: PeakMethod {
+                    resampling: ResampleMode::Sinc,
+                    headroom_db: 2.0,
+                },
             },
             TaskRequest::PackVolumeScan {
                 tracks: vec![
@@ -1159,7 +1183,10 @@ mod tests {
                     ("02 second.vgm".to_owned(), AudioSource::Vgm(sample_vgm())),
                 ],
                 sample_rate: 44_100,
-                resampling: ResampleMode::Linear,
+                method: PeakMethod {
+                    resampling: ResampleMode::Linear,
+                    headroom_db: 0.0,
+                },
             },
             TaskRequest::LoopSearch {
                 source: LoopSearchSource::Vgm(sample_vgm()),
@@ -1178,7 +1205,10 @@ mod tests {
         let bytes = encode_request(&TaskRequest::VolumeScan {
             source: AudioSource::Dro(sample_song()),
             sample_rate: 12_345,
-            resampling: ResampleMode::Sinc,
+            method: PeakMethod {
+                resampling: ResampleMode::Sinc,
+                headroom_db: 2.0,
+            },
         })
         .unwrap();
         let TaskRequest::VolumeScan { sample_rate, .. } = decode_request(&bytes).unwrap() else {
@@ -1259,6 +1289,7 @@ mod tests {
             TaskResult::Peak(Peak {
                 max_level: 12_345,
                 clipped: true,
+                headroom_db: 2.0,
             }),
             TaskResult::PackPeaks(vec![
                 (
@@ -1266,6 +1297,7 @@ mod tests {
                     Peak {
                         max_level: 1,
                         clipped: false,
+                        headroom_db: 0.0,
                     },
                 ),
                 (
@@ -1273,6 +1305,7 @@ mod tests {
                     Peak {
                         max_level: 32_767,
                         clipped: true,
+                        headroom_db: 0.0,
                     },
                 ),
             ]),
@@ -1294,6 +1327,7 @@ mod tests {
         let bytes = encode_result(&TaskResult::Peak(Peak {
             max_level: -321,
             clipped: true,
+            headroom_db: 0.0,
         }));
         let TaskResult::Peak(peak) = decode_result(&bytes).unwrap() else {
             panic!("decoded the wrong variant");
@@ -1316,7 +1350,10 @@ mod tests {
         let bytes = encode_request(&TaskRequest::VolumeScan {
             source: AudioSource::Dro(sample_song()),
             sample_rate: 48_000,
-            resampling: ResampleMode::Sinc,
+            method: PeakMethod {
+                resampling: ResampleMode::Sinc,
+                headroom_db: 2.0,
+            },
         })
         .unwrap();
         // Lopping off the tail must surface an Eof, never an index panic.

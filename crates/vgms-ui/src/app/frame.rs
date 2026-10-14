@@ -533,6 +533,14 @@ impl VgmStudioApp {
                 )),
             }
         }
+        if let Some(result) = self.files.poll_picked_instrument() {
+            match result {
+                Ok(file) => self.replace_instrument_from(&file),
+                Err(message) => self
+                    .alerts
+                    .push_back(Alert::new(crate::strings::APP_ERR_OPEN_FILE_TITLE, message)),
+            }
+        }
         if let Some(result) = self.files.poll_folder() {
             match result {
                 Ok(folder) => self.open_folder(folder),
@@ -807,7 +815,7 @@ impl VgmStudioApp {
             TaskRequest::VolumeScan {
                 source,
                 sample_rate: self.config.audio.frequency,
-                resampling: self.resample_mode(),
+                method: self.peak_method(),
             },
             None,
         );
@@ -827,8 +835,9 @@ impl VgmStudioApp {
                     self.status = crate::strings::APP_STATUS_SONG_SILENT.to_owned();
                     return;
                 }
-                // The modifier-ladder volume that lifts the peak to full scale.
-                let volume = vgms_core::matched_volume(peak.max_level);
+                // The modifier-ladder volume that lifts the peak to full scale,
+                // less whatever headroom the measurement asked for.
+                let volume = vgms_core::matched_volume(peak.gain_level());
                 self.set_boost(volume, true);
                 let dbfs = vgms_core::peak_dbfs(peak.max_level);
                 self.status = crate::strings::app_status_matched_volume(dbfs, volume);
@@ -838,7 +847,7 @@ impl VgmStudioApp {
                 // result is simply dropped.
                 if let Some(dialog) = self.dialogs.vgm_metadata.as_mut() {
                     dialog.apply_measured_peak(peak);
-                    let modifier = vgms_core::suggest_volume_modifier(peak.max_level, None);
+                    let modifier = vgms_core::suggest_volume_modifier(peak.gain_level(), None);
                     let dbfs = vgms_core::peak_dbfs(peak.max_level);
                     self.status = crate::strings::app_status_measured_modifier(dbfs, modifier);
                 }
@@ -919,7 +928,7 @@ impl VgmStudioApp {
                     self.status = crate::strings::app_status_screenshot_added(&name);
                 }
                 SavePurpose::PackOp => self.advance_pack_run(),
-                SavePurpose::ExportZip => {
+                SavePurpose::ExportZip | SavePurpose::InstrumentExport => {
                     let shown = path
                         .as_ref()
                         .map_or_else(|| name.clone(), |p| p.display().to_string());
@@ -959,7 +968,7 @@ impl VgmStudioApp {
                 }
                 // The build's status is still on the bar, reading as a finished
                 // export -- gzipped tracks and all. Say what actually happened.
-                SavePurpose::ExportZip => {
+                SavePurpose::ExportZip | SavePurpose::InstrumentExport => {
                     self.status = crate::strings::APP_STATUS_EXPORT_CANCELLED.to_owned();
                 }
                 // Split files save in place, so there is no picker to cancel --
@@ -1209,6 +1218,11 @@ impl VgmStudioApp {
             if input.consume_shortcut(&menus::DRO_INFO) {
                 actions.push(Action::Edit(EditAction::OpenDroInfo));
             }
+            if input.consume_shortcut(&menus::INSTRUMENTS) {
+                actions.push(Action::Edit(EditAction::OpenInstruments {
+                    merge_modulator_level: false,
+                }));
+            }
             if input.consume_shortcut(&menus::HELP) {
                 actions.push(Action::Ui(UiAction::Help));
             }
@@ -1351,16 +1365,40 @@ impl VgmStudioApp {
         self.boost_ceiling = self.audio.min_engaged_boost();
 
         let playing = self.audio.is_playing();
+        // An Instruments-dialog audition holds the output for a note's length.
+        // Its clock is not the song's, so none of the position tracking below
+        // applies; it ends with its note, or with the dialog that started it.
+        let auditioning = self.auditioning;
+        if auditioning {
+            let put_down = self.keyboard_put_down(ctx.input(|input| input.time));
+            if !playing
+                || self.audio.is_finished()
+                || self.dialogs.instruments.is_none()
+                || put_down
+            {
+                self.end_audition();
+            } else if self.keyboard.is_some() {
+                // A keyboard's keys bring their own frames; these are only to
+                // notice it being put down.
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         // The loop indicator (drawn by the transport deck) and the position
         // panel's looping gate track the same fact: a loop actively repeating in
         // the editor. The scaled total, not the user's pick: the numerator counts
         // passes the engine derives from the same scaled count, so the two agree.
-        self.loop_progress = (self.active_tab == AppTab::Editor && self.loop_enabled && playing)
-            .then(|| self.audio.position())
-            .flatten()
-            .map(|position| (position.loop_iteration, self.loop_total));
+        self.loop_progress =
+            (self.active_tab == AppTab::Editor && self.loop_enabled && playing && !auditioning)
+                .then(|| self.audio.position())
+                .flatten()
+                .map(|position| (position.loop_iteration, self.loop_total));
         self.position.set_looping(self.loop_progress.is_some());
-        if self.active_tab == AppTab::Editor {
+        if auditioning {
+            // The audition was dealt with above; the song's cursor stands still.
+            self.was_playing = false;
+        } else if self.active_tab == AppTab::Editor {
             // One more update after playback ends, so the readout and cursor land
             // on the exact final position instead of freezing a buffer short of
             // it.
@@ -1399,12 +1437,14 @@ impl VgmStudioApp {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        self.was_playing = playing;
+        // An audition is not the song playing: when it stops there is no final
+        // song position to land on.
+        self.was_playing = playing && !auditioning;
         // The cursor's phosphor afterglow: record its position while playing,
         // age the ghosts out, and keep the repaints coming while any still glow
         // (so the trail finishes fading after playback stops).
         let now = ctx.input(|input| input.time);
-        if playing && self.active_tab == AppTab::Editor {
+        if playing && !auditioning && self.active_tab == AppTab::Editor {
             self.waveform.record_trail(now);
         }
         if self.waveform.prune_trail(now) {

@@ -70,12 +70,16 @@ cargo run -p vgms-app -- split song.dro          # one WAV per channel used
 cargo run -p vgms-app -- split --song song.vgm   # one VGM per channel instead
 cargo run -p vgms-app -- optimize song.vgm       # drop redundant writes, merge delays
 cargo run -p vgms-app -- volume --boost 2 a.vgm  # set the header volume boost (batch)
+cargo run -p vgms-app -- replaygain packdir/     # level a folder of VGMs as one album
+cargo run -p vgms-app -- instruments song.vgm    # list the OPL instruments a song plays
+cargo run -p vgms-app -- instruments song.vgm --export out/   # ...and save them as a .wopl bank
+cargo run -p vgms-app -- instruments song.vgm --export out/ --format fui   # ...or for Furnace, macros included
 cargo run -p vgms-app -- retrowave-probe         # find and test a RetroWave board
 ```
 
-The six subcommands are `play`, `render`, `split`, `optimize`, `volume` and
-`retrowave-probe`. `convert` is **not** one -- DRO v2 -> v1 is a GUI action
-(Edit > Convert to DRO v1).
+The eight subcommands are `play`, `render`, `split`, `optimize`, `volume`,
+`replaygain`, `instruments` and `retrowave-probe`. `convert` is **not** one -- DRO v2 -> v1 is
+a GUI action (Edit > Convert to DRO v1).
 
 DRO v2 -> v1 conversion (the old `dro2to1`) is GUI-only now, under Edit >
 Convert to DRO v1.
@@ -83,13 +87,17 @@ Convert to DRO v1.
 Two things to know about the release build, which is linked as a *GUI-subsystem*
 executable so double-clicking it does not flash a console window:
 
-- An interactive shell does not wait for a GUI-subsystem process, so the prompt
-  comes back immediately and the subcommand's output interleaves with it. Piping
-  (`vgmstudio help | more`) and `cmd`-style redirection (`cmd /c "vgmstudio help >
-  out.txt"`) both capture it, but **PowerShell's `>` writes an empty file** —
-  PowerShell has already moved on by the time the process prints. Debug builds
-  are console-subsystem and behave like any other console program, so this only
-  affects a release build run by hand.
+- An interactive shell does not wait for a GUI-subsystem process, so run
+  `vgmstudio.exe` by hand and the prompt comes back immediately, with the
+  subcommand's output landing on top of it (and PowerShell's `>` writes an empty
+  file). The fix is **`vgmstudio.com`**, a console-subsystem launcher that runs
+  the `vgmstudio.exe` beside it and waits, passing through its output,
+  redirection and exit code. Typing `vgmstudio` in `cmd` or PowerShell picks
+  `.com` before `.exe` (`PATHEXT` order), so the shell waits. A GUI launch
+  (no subcommand) is not waited for. Cargo cannot name a binary `.com`, so build
+  the pair with `tools/build-release.ps1`, which copies the
+  `vgmstudio-console.exe` binary to `target/release/vgmstudio.com`, and ship
+  both files. Debug builds are console-subsystem and need neither.
 - A file whose name is exactly `play`, `render`, `split`, `convert` or `help`
   parses as a subcommand. Open it as `vgmstudio .\play`.
 

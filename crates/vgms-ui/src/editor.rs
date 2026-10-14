@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use vgms_core::opl_patch::rewrite::{self, MacroEdit, RewriteReport};
+use vgms_core::opl_patch::{ExtractOptions, OplPatch, PatchId, PatchSet, extract_vgm};
 use vgms_core::undo::{
     DeleteCommands, DeleteInstructions, ReplaceStream, ReplaceVgm, UpdateHeader,
 };
@@ -153,6 +155,28 @@ pub enum OptimizeVgmOutcome {
     KeptOriginal(String),
 }
 
+/// What [`Editor::apply_instrument_edits`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstrumentEditOutcome {
+    /// What the rewrite changed. All zeroes when the edits changed nothing, in
+    /// which case the document was left alone.
+    pub report: RewriteReport,
+    /// Whether a DRO became a VGM to hold the result.
+    pub converted: bool,
+}
+
+/// What [`Editor::set_vgm_metadata`] had to do beyond storing the fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VgmMetadataOutcome {
+    /// The loop point was past the end of the current song and was cleared.
+    pub loop_dropped: bool,
+    /// The version (e.g. `"1.51"`) the file declared before it was restamped.
+    pub version_changed_from: Option<String>,
+    /// Why the new version, or room for the loop counts and volume modifier,
+    /// could not be given; the version and those fields were left as they were.
+    pub refused: Option<String>,
+}
+
 /// What loading a DRO found, for the two load-time warning dialogs.
 /// Always all-clear for a VGM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -223,6 +247,11 @@ pub struct Editor {
     /// [`Self::ensure_folds`] whenever the document's length has changed since it
     /// was last built, so it always matches what is loaded.
     fold: FoldMap,
+    /// The instruments last extracted from the document, with the revision and
+    /// the options they were read at. Keyed on the revision rather than
+    /// invalidated by hand: every stream edit bumps it, so a stale set simply
+    /// stops matching.
+    instruments: Option<(u64, ExtractOptions, Arc<PatchSet>)>,
 }
 
 impl Editor {
@@ -289,6 +318,90 @@ impl Editor {
     #[must_use]
     pub fn vgm_arc(&self) -> Option<Arc<VgmFile>> {
         self.vgm_source.clone()
+    }
+
+    /// The instruments the loaded OPL document plays, or `None` when it is not
+    /// an OPL document (or nothing is open).
+    ///
+    /// A DRO is read through the same VGM projection that plays it, so what is
+    /// found is what is heard -- the projection supplies the waveform-select
+    /// enable a v1 capture leaves out. The note indices in the set are therefore
+    /// rows of that projection, not of the DRO.
+    ///
+    /// Extraction walks the whole stream, so the result is kept until the
+    /// stream next changes.
+    pub fn instruments(&mut self, options: ExtractOptions) -> Option<Arc<PatchSet>> {
+        if let Some((revision, cached, set)) = &self.instruments
+            && *revision == self.revision
+            && *cached == options
+        {
+            return Some(Arc::clone(set));
+        }
+        let set = match (&self.dro, &self.vgm) {
+            (Some(song), _) => extract_vgm(&convert::opl_song_to_vgm_file(song).ok()?, options)?,
+            (None, Some(file)) => extract_vgm(file, options)?,
+            (None, None) => return None,
+        };
+        let set = Arc::new(set);
+        self.instruments = Some((self.revision, options, Arc::clone(&set)));
+        Some(set)
+    }
+
+    /// Rewrites the song so that each instrument named in `edits` plays as its
+    /// replacement, undoably ("Edit Instruments").
+    ///
+    /// `set` must be the one [`Self::instruments`] gave for the song as it now
+    /// stands; the rewrite refuses a stale one. An edit that changes nothing
+    /// leaves the document, and its undo history, alone. `macro_edits` change
+    /// steps of the instruments' macros in the same pass.
+    ///
+    /// A DRO cannot hold the result: its edit runs over the same VGM projection
+    /// that plays it, and the document *becomes* that VGM -- as Convert to VGM
+    /// would make it, history wiped, except that it is left unsaved, since it
+    /// now differs from anything on disk.
+    ///
+    /// # Errors
+    /// If nothing is loaded, the document is not an OPL song, or the rewrite
+    /// refuses the edits (a stale set, a replacement of another kind of voice).
+    pub fn apply_instrument_edits(
+        &mut self,
+        set: &PatchSet,
+        edits: &[(PatchId, OplPatch)],
+        macro_edits: &[MacroEdit],
+    ) -> Result<InstrumentEditOutcome, String> {
+        if let Some(song) = self.dro.as_ref() {
+            let file = convert::dro_to_vgm(song).map_err(|e| e.to_string())?;
+            let (edited, report) = rewrite::apply_with_macros(&file, set, edits, macro_edits)
+                .map_err(|e| e.to_string())?;
+            let changed = report.rewritten > 0 || report.injected > 0;
+            if changed {
+                self.load_vgm(edited, None);
+                self.saved_revision = None;
+            }
+            return Ok(InstrumentEditOutcome {
+                report,
+                converted: changed,
+            });
+        }
+        let file = self
+            .vgm
+            .as_mut()
+            .ok_or(crate::strings::EDITOR_NO_SONG_LOADED)?;
+        let (edited, report) =
+            rewrite::apply_with_macros(file, set, edits, macro_edits).map_err(|e| e.to_string())?;
+        if report.rewritten > 0 || report.injected > 0 {
+            self.vgm_undo
+                .execute(Box::new(ReplaceVgm::new("Edit Instruments", edited)), file);
+            // Added writes shift the rows after them, so a selection no longer
+            // means what it did; the loop is remapped inside the file itself.
+            self.selection.clear();
+            self.reset_markers();
+            self.bump_revision();
+        }
+        Ok(InstrumentEditOutcome {
+            report,
+            converted: false,
+        })
     }
 
     /// The timeline the waveform and the transport read from: the OPL song's
@@ -969,34 +1082,52 @@ impl Editor {
         self.metadata_dirty = true;
     }
 
-    /// Applies the edited VGM header fields. Not undoable. Returns `true` if the
-    /// loop point was out of range for the *current* (possibly shortened since
-    /// the dialog opened) song and had to be dropped, so the caller can surface
-    /// it instead of losing it silently.
+    /// Applies the edited VGM header fields, and restamps the file as `version`
+    /// (`None` keeps its own). Not undoable. The outcome says what the caller
+    /// should surface rather than let pass silently.
     ///
-    /// An out-of-range loop point is dropped rather than stored: the VGM writer
+    /// An out-of-range loop point (for the *current* song, possibly shortened
+    /// since the dialog opened) is dropped rather than stored: the VGM writer
     /// panics on a loop point past the end.
+    ///
+    /// A loop count or volume modifier the target version predates is cleared
+    /// (`version::LOOP_BASE_SINCE` and friends) -- the dialog disables those
+    /// fields, and this is the backstop. A field the version allows but the
+    /// header has no slot for (its data starts before `0x80`) gets one: the
+    /// header grows, through the same verified [`vgms_core::vgm::version::retarget`]
+    /// a version change goes through. If that is refused the version and those
+    /// fields stay as they were and the outcome says why; the loop point still
+    /// lands.
     pub fn set_vgm_metadata(
         &mut self,
+        version: Option<u32>,
         loop_point: Option<usize>,
         loop_end: Option<usize>,
         loop_base: u8,
         loop_modifier: u8,
         volume_modifier: u8,
-    ) -> bool {
-        let Some(file) = self.vgm.as_mut() else {
-            return false;
+    ) -> VgmMetadataOutcome {
+        use vgms_core::vgm::version::{
+            LOOP_BASE_SINCE, LOOP_MODIFIER_SINCE, VOLUME_MODIFIER_SINCE, retarget,
         };
-        let len = file.len();
-        let clamped = loop_point.filter(|&index| index < len);
-        let dropped = clamped != loop_point;
-        let clamped_end = clamped
-            .and_then(|start| loop_end.filter(|&end| end <= len && end > start && end < len));
+
+        let mut outcome = VgmMetadataOutcome::default();
+        let Some(file) = self.vgm.as_mut() else {
+            return outcome;
+        };
+        let from = file.header.version();
+        let to = version.unwrap_or(from);
+        let allowed = |value: u8, since: u32| if to >= since { value } else { 0 };
+        let loop_base = allowed(loop_base, LOOP_BASE_SINCE);
+        let loop_modifier = allowed(loop_modifier, LOOP_MODIFIER_SINCE);
+        let volume_modifier = allowed(volume_modifier, VOLUME_MODIFIER_SINCE);
+
         // What the header holds now, against what it holds after. The setters
         // report whether the header had *room* for the field, not whether the
         // value moved, so the comparison has to be made here.
         let fields = |file: &VgmFile| {
             (
+                file.header.version(),
                 file.loop_index(),
                 file.loop_end_index(),
                 file.header.loop_base(),
@@ -1005,16 +1136,47 @@ impl Editor {
             )
         };
         let before = fields(file);
+        let start_before = file.header.data_start();
 
+        let needs_room = (volume_modifier != 0 && !file.header.has_volume_modifier_slot())
+            || ((loop_base, loop_modifier) != (0, 0) && !file.header.has_loop_count_slots());
+        if to != from || needs_room {
+            // The counts go in before the rewrite as well as after: a lower
+            // target must not still hold a field it predates when `retarget`
+            // checks, and a slot that is missing now exists after.
+            let mut next = VgmFile::clone(file);
+            next.header.set_loop_counts(loop_base, loop_modifier);
+            next.header.set_volume_modifier(volume_modifier);
+            match retarget(&next, to) {
+                Ok(mut retargeted) => {
+                    retargeted.header.set_loop_counts(loop_base, loop_modifier);
+                    retargeted.header.set_volume_modifier(volume_modifier);
+                    // The stream is untouched (the rewrite checks it), so rows,
+                    // markers and selection all still line up.
+                    *file = retargeted;
+                }
+                Err(error) => outcome.refused = Some(error.to_string()),
+            }
+        } else {
+            file.header.set_loop_counts(loop_base, loop_modifier);
+            file.header.set_volume_modifier(volume_modifier);
+        }
+
+        let len = file.len();
+        let clamped = loop_point.filter(|&index| index < len);
+        outcome.loop_dropped = clamped != loop_point;
+        let clamped_end = clamped
+            .and_then(|start| loop_end.filter(|&end| end <= len && end > start && end < len));
         file.set_loop_rows(clamped, clamped_end);
-        file.header.set_loop_counts(loop_base, loop_modifier);
-        file.header.set_volume_modifier(volume_modifier);
-        let changed = fields(file) != before;
 
+        if file.header.version() != from {
+            outcome.version_changed_from = Some(vgms_core::vgm::header::format_version(from));
+        }
+        let changed = fields(file) != before || file.header.data_start() != start_before;
         self.markers = RangeMarkers::from_vgm(file);
         self.refresh_vgm_views();
         self.metadata_dirty |= changed;
-        dropped
+        outcome
     }
 
     /// Writes the marked region into the song's VGM loop fields.
@@ -1678,6 +1840,124 @@ mod tests {
     }
 
     #[test]
+    fn instruments_are_read_once_per_revision() {
+        let (mut editor, _) = loaded(&tone_song());
+        let options = ExtractOptions::default();
+        let first = editor
+            .instruments(options)
+            .expect("a DRO is an OPL document");
+        assert_eq!(first.patches.len(), 1);
+        assert_eq!(first.notes.len(), 1);
+        // Asking again hands back the same set, not a second walk.
+        let again = editor.instruments(options).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        // Different options are a different question.
+        let merged = editor
+            .instruments(ExtractOptions {
+                merge_modulator_level: true,
+            })
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &merged));
+
+        // An edit to the stream makes the cached set stale.
+        editor.selection.select_only(0);
+        assert!(editor.delete_selection());
+        let after = editor.instruments(options).unwrap();
+        assert!(!Arc::ptr_eq(&first, &after));
+    }
+
+    fn attack_edit(set: &PatchSet) -> (PatchId, OplPatch) {
+        use vgms_core::opl_patch::{OpField, PatchField};
+        let mut patch = set.patches[0].patch;
+        patch.set(
+            PatchField::Op {
+                op: 1,
+                field: OpField::Attack,
+            },
+            6,
+        );
+        (0, patch)
+    }
+
+    #[test]
+    fn an_instrument_edit_is_one_undoable_step() {
+        let (mut editor, _) = loaded_vgm(&crate::test_song::instruments_vgm());
+        let options = ExtractOptions::default();
+        let set = editor.instruments(options).unwrap();
+        let original = editor.vgm().unwrap().clone();
+        let edit = attack_edit(&set);
+
+        let outcome = editor.apply_instrument_edits(&set, &[edit], &[]).unwrap();
+        assert!(!outcome.converted);
+        assert!(outcome.report.rewritten > 0);
+        assert_eq!(outcome.report.notes, 2);
+        assert!(editor.is_dirty());
+        assert_eq!(editor.undo_description(), Some("Edit Instruments"));
+        // The instruments are read afresh from the rewritten song.
+        let after = editor.instruments(options).unwrap();
+        assert_eq!(after.patches[0].patch, edit.1);
+        assert_eq!(after.notes.len(), set.notes.len());
+
+        assert_eq!(editor.undo(), Some("Edit Instruments".to_owned()));
+        assert_eq!(editor.vgm().unwrap(), &original);
+        assert_eq!(editor.instruments(options).unwrap().patches, set.patches);
+    }
+
+    #[test]
+    fn an_instrument_edit_that_changes_nothing_is_not_an_edit() {
+        let (mut editor, _) = loaded_vgm(&crate::test_song::instruments_vgm());
+        let set = editor.instruments(ExtractOptions::default()).unwrap();
+        let same = (0, set.patches[0].patch);
+        let before = editor.revision();
+        let outcome = editor.apply_instrument_edits(&set, &[same], &[]).unwrap();
+        assert_eq!(outcome.report, RewriteReport::default());
+        assert_eq!(editor.revision(), before);
+        assert!(!editor.can_undo());
+        assert!(!editor.is_dirty());
+    }
+
+    #[test]
+    fn a_stale_instrument_set_is_refused() {
+        let (mut editor, _) = loaded_vgm(&crate::test_song::instruments_vgm());
+        let set = editor.instruments(ExtractOptions::default()).unwrap();
+        let edit = attack_edit(&set);
+        // The song changes under the set.
+        editor.selection.select_only(0);
+        assert!(editor.delete_selection());
+        assert!(editor.apply_instrument_edits(&set, &[edit], &[]).is_err());
+    }
+
+    /// A DRO cannot store the result, so the document becomes the VGM it plays
+    /// as -- unsaved, and with nowhere to save to yet.
+    #[test]
+    fn an_instrument_edit_turns_a_dro_into_a_vgm() {
+        let (mut editor, _) = loaded(&tone_song());
+        let set = editor.instruments(ExtractOptions::default()).unwrap();
+        let edit = attack_edit(&set);
+        let outcome = editor.apply_instrument_edits(&set, &[edit], &[]).unwrap();
+        assert!(outcome.converted);
+        assert!(editor.dro_song().is_none());
+        assert!(editor.vgm().is_some_and(VgmFile::is_opl));
+        assert_eq!(editor.path, None);
+        assert!(editor.is_dirty());
+        let after = editor.instruments(ExtractOptions::default()).unwrap();
+        assert_eq!(after.patches[0].patch, edit.1);
+    }
+
+    #[test]
+    fn a_document_that_is_not_opl_has_no_instruments() {
+        let mut editor = Editor::new();
+        assert!(editor.instruments(ExtractOptions::default()).is_none());
+        let picked = PickedFile {
+            name: "md.vgm".to_owned(),
+            path: None,
+            bytes: mega_drive_vgm(),
+        };
+        editor.load(picked).unwrap();
+        assert!(editor.instruments(ExtractOptions::default()).is_none());
+    }
+
+    #[test]
     fn deleting_with_no_selection_does_nothing() {
         let (mut editor, _) = loaded(&dro_song_v2());
         let before = editor.revision();
@@ -1810,22 +2090,146 @@ mod tests {
         let len = editor.len();
 
         // The dialog captured a longer song than the one being edited now.
-        let dropped = editor.set_vgm_metadata(Some(len + 50), None, 0, 0, 0);
+        let dropped = editor
+            .set_vgm_metadata(None, Some(len + 50), None, 0, 0, 0)
+            .loop_dropped;
         assert!(dropped, "the caller is told the loop point was dropped");
         assert_eq!(editor.vgm().unwrap().vgm_meta().loop_point, None);
         // The write path must not panic on what was just stored.
         editor.save_bytes().unwrap();
 
         // A valid loop point still lands, and is not reported as dropped.
-        let dropped = editor.set_vgm_metadata(Some(len - 1), None, 1, 2, 3);
+        let dropped = editor
+            .set_vgm_metadata(Some(0x160), Some(len - 1), None, 1, 2, 3)
+            .loop_dropped;
         assert!(!dropped);
         let meta = editor.vgm().unwrap().vgm_meta();
         assert_eq!(meta.loop_point, Some(len - 1));
+        // The converted file is v1.51; the loop base needs the 1.60 asked for.
         assert_eq!(
             (meta.loop_base, meta.loop_modifier, meta.volume_modifier),
             (1, 2, 3)
         );
         editor.save_bytes().unwrap();
+    }
+
+    /// An SN76489 VGM declaring `version` with its data at `header_len`: a few
+    /// writes and waits, so it has rows to loop.
+    fn sized_vgm(version: u32, header_len: usize) -> VgmFile {
+        sized_vgm_with(
+            version,
+            header_len,
+            &[0x50, 0x9F, 0x62, 0x50, 0xBF, 0x62, 0x66],
+        )
+    }
+
+    /// [`sized_vgm`] with `stream` as its commands.
+    fn sized_vgm_with(version: u32, header_len: usize, stream: &[u8]) -> VgmFile {
+        fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut bytes = vec![0u8; header_len];
+        bytes[..4].copy_from_slice(b"Vgm ");
+        put_u32(&mut bytes, 0x08, version);
+        if version >= 0x150 {
+            put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
+        }
+        put_u32(&mut bytes, 0x0C, 3_579_545); // SN76489 clock
+        bytes.extend_from_slice(stream);
+        let eof = bytes.len();
+        put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
+        vgms_core::vgm::file::read("old.vgm", &bytes).unwrap()
+    }
+
+    fn saved(editor: &Editor) -> VgmFile {
+        vgms_core::vgm::file::read("old.vgm", &editor.save_bytes().unwrap()).unwrap()
+    }
+
+    fn counts(file: &VgmFile) -> (u8, u8, u8) {
+        let meta = file.vgm_meta();
+        (meta.loop_base, meta.loop_modifier, meta.volume_modifier)
+    }
+
+    #[test]
+    fn keeping_an_old_version_clears_the_fields_it_predates() {
+        // v1.10: players read none of the three, so none is kept.
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x110, 0x40));
+
+        let outcome = editor.set_vgm_metadata(None, Some(1), None, 1, 2, 0x20);
+
+        assert_eq!(outcome, VgmMetadataOutcome::default());
+        let file = saved(&editor);
+        assert_eq!(file.header.version(), 0x110);
+        assert_eq!(counts(&file), (0, 0, 0));
+        assert_eq!(file.vgm_meta().loop_point, Some(1), "the loop still lands");
+    }
+
+    #[test]
+    fn raising_the_version_gives_the_fields_a_slot() {
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x110, 0x40));
+        let rows = editor.len();
+
+        let outcome = editor.set_vgm_metadata(Some(0x160), Some(1), None, 1, 2, 0x20);
+
+        assert_eq!(outcome.version_changed_from.as_deref(), Some("1.10"));
+        assert_eq!(outcome.refused, None);
+        assert!(editor.is_dirty());
+        assert_eq!(editor.len(), rows, "the stream is untouched");
+        let file = saved(&editor);
+        assert_eq!(file.header.version(), 0x160);
+        assert_eq!(file.header.data_start(), 0x80);
+        assert_eq!(counts(&file), (1, 2, 0x20));
+        assert_eq!(file.vgm_meta().loop_point, Some(1));
+    }
+
+    #[test]
+    fn a_short_header_grows_at_its_own_version() {
+        // v1.51 allows a loop modifier, but its data starts at 0x60.
+        let (mut editor, _) = loaded_vgm(&sized_vgm(0x151, 0x60));
+
+        let outcome = editor.set_vgm_metadata(None, None, None, 0, 3, 0);
+
+        assert_eq!(outcome, VgmMetadataOutcome::default(), "no version change");
+        assert!(editor.is_dirty());
+        let file = saved(&editor);
+        assert_eq!(file.header.version(), 0x151);
+        assert_eq!(file.header.data_start(), 0x80);
+        assert_eq!(counts(&file), (0, 3, 0));
+    }
+
+    #[test]
+    fn lowering_the_version_clears_what_it_predates() {
+        let mut original = sized_vgm(0x171, 0x100);
+        original.header.set_loop_counts(1, 2);
+        let (mut editor, _) = loaded_vgm(&original);
+
+        // The loop base is a 1.60 field; at 1.51 it goes, the rest stays.
+        let outcome = editor.set_vgm_metadata(Some(0x151), None, None, 1, 2, 0x20);
+
+        assert_eq!(outcome.version_changed_from.as_deref(), Some("1.71"));
+        let file = saved(&editor);
+        assert_eq!(file.header.version(), 0x151);
+        assert_eq!(counts(&file), (0, 2, 0x20));
+    }
+
+    #[test]
+    fn a_refused_version_keeps_the_old_one_and_says_why() {
+        // `0x41 xx` grows an operand at 1.60, so 1.51 cannot be raised past it.
+        let (mut editor, _) = loaded_vgm(&sized_vgm_with(
+            0x151,
+            0x80,
+            &[0x41, 0x00, 0x50, 0x9F, 0x62, 0x66],
+        ));
+
+        let outcome = editor.set_vgm_metadata(Some(0x160), Some(1), None, 1, 0, 0);
+
+        let why = outcome.refused.expect("reported, not dropped silently");
+        assert!(why.contains("0x41"), "{why}");
+        assert_eq!(outcome.version_changed_from, None);
+        let file = saved(&editor);
+        assert_eq!(file.header.version(), 0x151);
+        assert_eq!(counts(&file), (0, 0, 0), "the loop base waited on 1.60");
+        assert_eq!(file.vgm_meta().loop_point, Some(1), "the loop still lands");
     }
 
     #[test]
@@ -1841,7 +2245,7 @@ mod tests {
         // rows before it comes back as the first row at that instant -- the
         // file cannot express the difference. What matters is that it still
         // bounds a real region, and that the markers say what was stored.
-        editor.set_vgm_metadata(Some(1), Some(len - 1), 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(1), Some(len - 1), 0, 0, 0);
         let stored = editor.vgm().unwrap().vgm_meta().loop_end;
         assert!(
             matches!(stored, Some(end) if (2..len).contains(&end)),
@@ -1855,12 +2259,12 @@ mod tests {
 
         // At the end of the song: stored as `None`, which already means that --
         // and is what lets a later trim widen the loop with the song.
-        editor.set_vgm_metadata(Some(1), Some(len), 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(1), Some(len), 0, 0, 0);
         assert_eq!(editor.vgm().unwrap().vgm_meta().loop_end, None);
 
         // At or before the start, or past the song: no region to bound.
         for end in [Some(1), Some(0), Some(len + 5)] {
-            editor.set_vgm_metadata(Some(1), end, 0, 0, 0);
+            editor.set_vgm_metadata(None, Some(1), end, 0, 0, 0);
             assert_eq!(
                 editor.vgm().unwrap().vgm_meta().loop_end,
                 None,
@@ -1869,7 +2273,7 @@ mod tests {
         }
 
         // And an end without a start describes a region with no beginning.
-        editor.set_vgm_metadata(None, Some(2), 0, 0, 0);
+        editor.set_vgm_metadata(None, None, Some(2), 0, 0, 0);
         let meta = editor.vgm().unwrap().vgm_meta();
         assert_eq!((meta.loop_point, meta.loop_end), (None, None));
         editor.save_bytes().unwrap();
@@ -1972,7 +2376,7 @@ mod tests {
         editor.convert_to_vgm().unwrap();
         let len = editor.len();
         // A loop that starts inside the region being kept.
-        editor.set_vgm_metadata(Some(2), None, 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(2), None, 0, 0, 0);
         editor.markers.set_start(1, len);
         editor.markers.set_end(len - 1, len);
 
@@ -2032,7 +2436,7 @@ mod tests {
         assert!(!editor.is_dirty(), "a fresh conversion is clean");
         let revision = editor.revision();
 
-        editor.set_vgm_metadata(Some(1), None, 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(1), None, 0, 0, 0);
         assert!(editor.is_dirty(), "a loop point is unsaved work");
         // The instruction stream did not change, so the audio snapshot and the
         // waveform must stay valid -- bumping the revision would reload the
@@ -2057,10 +2461,10 @@ mod tests {
         // discard nothing would train the prompt to be ignored.
         let (mut editor, _) = loaded(&tone_song());
         editor.convert_to_vgm().unwrap();
-        editor.set_vgm_metadata(Some(1), None, 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(1), None, 0, 0, 0);
         editor.mark_saved();
 
-        editor.set_vgm_metadata(Some(1), None, 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(1), None, 0, 0, 0);
         assert!(
             !editor.is_dirty(),
             "re-saving identical values changes nothing"
@@ -2095,7 +2499,7 @@ mod tests {
     fn loading_a_song_clears_a_metadata_edit() {
         let (mut editor, _) = loaded(&tone_song());
         editor.convert_to_vgm().unwrap();
-        editor.set_vgm_metadata(Some(1), None, 0, 0, 0);
+        editor.set_vgm_metadata(None, Some(1), None, 0, 0, 0);
         assert!(editor.is_dirty());
 
         editor.load(picked(&tone_song())).unwrap();

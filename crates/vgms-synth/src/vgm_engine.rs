@@ -176,6 +176,20 @@ impl Voice {
     }
 }
 
+/// One register write made *now*, from outside the command stream.
+///
+/// A VGM is a log, and everything else this engine does is replaying one. This
+/// is the exception: a note keyed by hand has no row to live on, so its writes
+/// go to the chip wherever the stream has got to. See
+/// [`VgmEngine::write_live`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveWrite {
+    /// The chip, which instance of it, and which of its ports.
+    pub target: ChipTarget,
+    pub addr: u16,
+    pub data: u16,
+}
+
 /// A VGM played through whatever cores this app has.
 pub struct VgmEngine {
     file: Arc<VgmFile>,
@@ -381,6 +395,18 @@ impl VgmEngine {
     pub fn set_trims(&mut self, trims: ChipTrims) {
         self.trims = trims;
         self.apply_mix();
+    }
+
+    /// Writes a register now, between whatever the stream wrote last and
+    /// whatever it writes next.
+    ///
+    /// Routed as a stream write is -- to the voice the target names, through
+    /// the core's own write pacing -- and dropped the same way when the file
+    /// declares no such chip. Nothing is kept: a rewind or a seek resets the
+    /// chips and the write is gone, which is right for a note someone was
+    /// holding and would be wrong for anything meant to last.
+    pub fn write_live(&mut self, write: LiveWrite) {
+        self.write(write.target, write.addr, write.data, false);
     }
 
     /// Pushes the stored mutes, pans and trims into every voice.
@@ -1425,6 +1451,154 @@ mod tests {
             ],
             "each write went to its own chip, on its own port"
         );
+    }
+
+    /// A live write is a write like any other: it goes to the chip, instance
+    /// and port its target names, between the stream's own, and one for a
+    /// chip the file does not declare goes nowhere.
+    #[test]
+    fn a_live_write_reaches_its_chip_between_the_streams_own() {
+        // A write, a wait, a write: the live one lands in the wait.
+        let file = vgm(
+            &[(ChipKind::Ymf262, 14_318_180)],
+            &[0x5F, 0x05, 0x01, 0x61, 0x00, 0x10, 0x5E, 0xB0, 0x00, 0x66],
+        );
+        let log: Log<(u8, u16, u16)> = Arc::new(Mutex::new(Vec::new()));
+
+        struct Tap(Log<(u8, u16, u16)>);
+        impl ChipCore for Tap {
+            fn reset(&mut self, _clock: u32, _variant: bool) {}
+            fn native_rate(&self) -> u32 {
+                44_100
+            }
+            fn write(&mut self, port: u8, addr: u16, data: u16) {
+                self.0
+                    .lock()
+                    .expect("not poisoned")
+                    .push((port, addr, data));
+            }
+            fn render(&mut self, out: &mut [i32]) {
+                out.fill(0);
+            }
+        }
+
+        let log_for_factory = Arc::clone(&log);
+        let mut engine = VgmEngine::with_cores(file, 44_100, move |_| {
+            Some(Box::new(Tap(Arc::clone(&log_for_factory))))
+        });
+        let mut out = vec![0i16; 64];
+        engine.render(&mut out);
+        let target = |kind, port| ChipTarget {
+            kind,
+            instance: 0,
+            port,
+        };
+        engine.write_live(LiveWrite {
+            target: target(ChipKind::Ymf262, 0),
+            addr: 0xA0,
+            data: 0x44,
+        });
+        engine.write_live(LiveWrite {
+            target: target(ChipKind::Ymf262, 1),
+            addr: 0x04,
+            data: 0x3F,
+        });
+        // No YM2612 is declared: there is no voice to take this.
+        engine.write_live(LiveWrite {
+            target: target(ChipKind::Ym2612, 0),
+            addr: 0x28,
+            data: 0xF0,
+        });
+        // Play out the rest of the wait and the stream's last write.
+        let mut out = vec![0i16; 16_384];
+        engine.render(&mut out);
+
+        assert_eq!(
+            *log.lock().expect("not poisoned"),
+            [
+                (1, 0x05, 0x01),
+                (0, 0xA0, 0x44),
+                (1, 0x04, 0x3F),
+                (0, 0xB0, 0x00),
+            ]
+        );
+    }
+
+    /// What a keyboard plays into: a stream of nothing, looped for ever. It
+    /// must never finish, and coming round must leave the chip alone -- a note
+    /// keyed into it by hand is still sounding on the other side of the seam.
+    #[test]
+    fn a_stream_looped_for_ever_never_finishes_or_resets_under_a_live_note() {
+        // One write, then 256 samples of nothing.
+        let file = vgm(
+            &[(ChipKind::Ymf262, 14_318_180)],
+            &[0x5F, 0x05, 0x01, 0x61, 0x00, 0x01, 0x66],
+        );
+        let log: Log<(u8, u16, u16)> = Arc::new(Mutex::new(Vec::new()));
+        let resets = Arc::new(Mutex::new(0usize));
+
+        struct Tap(Log<(u8, u16, u16)>, Arc<Mutex<usize>>);
+        impl ChipCore for Tap {
+            fn reset(&mut self, _clock: u32, _variant: bool) {
+                *self.1.lock().expect("not poisoned") += 1;
+            }
+            fn native_rate(&self) -> u32 {
+                44_100
+            }
+            fn write(&mut self, port: u8, addr: u16, data: u16) {
+                self.0
+                    .lock()
+                    .expect("not poisoned")
+                    .push((port, addr, data));
+            }
+            fn render(&mut self, out: &mut [i32]) {
+                out.fill(0);
+            }
+        }
+
+        let (log_for_factory, resets_for_factory) = (Arc::clone(&log), Arc::clone(&resets));
+        let rows = file.len();
+        let mut engine = VgmEngine::with_cores(file, 44_100, move |_| {
+            Some(Box::new(Tap(
+                Arc::clone(&log_for_factory),
+                Arc::clone(&resets_for_factory),
+            )))
+        });
+        engine.set_loop(Some(LoopConfig {
+            start: 0,
+            end: rows,
+            count: crate::clock::LoopCount::Infinite,
+            start_frames: 0,
+        }));
+        let built = *resets.lock().expect("not poisoned");
+
+        let mut out = vec![0i16; 64];
+        engine.render(&mut out);
+        engine.write_live(LiveWrite {
+            target: ChipTarget {
+                kind: ChipKind::Ymf262,
+                instance: 0,
+                port: 0,
+            },
+            addr: 0xB0,
+            data: 0x31,
+        });
+        // Ten times round.
+        let mut out = vec![0i16; 2 * 256 * 10];
+        assert_eq!(engine.render(&mut out), 256 * 10, "it never runs short");
+        assert!(!engine.is_finished());
+        assert_eq!(
+            *resets.lock().expect("not poisoned"),
+            built,
+            "the seam does not reset the chip"
+        );
+        let log = log.lock().expect("not poisoned");
+        let notes = log
+            .iter()
+            .filter(|&&write| write == (0, 0xB0, 0x31))
+            .count();
+        assert_eq!(notes, 1, "the note was keyed once and never disturbed");
+        assert!(log.len() > 10, "while the stream's own write came round");
     }
 
     /// The generic counterpart of the OPL `mask_replay` guarantee: a mute

@@ -826,7 +826,7 @@ impl VgmStudioApp {
     /// [`Self::handle_pack_peaks`] through `poll_services` and fill the Peak column.
     pub(super) fn scan_pack_volumes(&mut self) {
         let sample_rate = self.config.audio.frequency;
-        let resampling = self.resample_mode();
+        let method = self.peak_method();
         let Some(pack) = self.pack.as_ref() else {
             return;
         };
@@ -849,7 +849,7 @@ impl VgmStudioApp {
             TaskRequest::PackVolumeScan {
                 tracks,
                 sample_rate,
-                resampling,
+                method,
             },
             None,
         );
@@ -890,7 +890,8 @@ impl VgmStudioApp {
 
     /// Sets each scanned track's VGM volume modifier so the pack is levelled, as
     /// one undoable batch. The skip-unchanged logic and the serialisation live in
-    /// [`PackState::suggested_modifier_transaction`].
+    /// [`PackState::suggested_modifier_plan`], which also upgrades a track whose
+    /// header has no room for the modifier; any it cannot upgrade are alerted.
     ///
     /// `album` levels the whole pack by its loudest track (the VGMRips
     /// convention); otherwise each track is normalised to its own peak. It is
@@ -912,15 +913,25 @@ impl VgmStudioApp {
             return;
         }
         self.stop_preview();
-        let Some(transaction) = self
+        let plan = self
             .pack
             .as_ref()
-            .and_then(PackState::suggested_modifier_transaction)
-        else {
-            self.status = crate::strings::APP_STATUS_MODIFIERS_NOOP.to_owned();
-            return;
-        };
-        self.start_pack_run(transaction, PackRunKind::NewEdit);
+            .map(PackState::suggested_modifier_plan)
+            .unwrap_or_default();
+        let refused = !plan.refused.is_empty();
+        if refused {
+            self.alerts.push_back(Alert::new(
+                crate::strings::APP_MODIFIERS_REFUSED_TITLE,
+                crate::strings::app_modifiers_refused(&plan.refused),
+            ));
+        }
+        match plan.transaction {
+            Some(transaction) => self.start_pack_run(transaction, PackRunKind::NewEdit),
+            None if refused => {
+                self.status = crate::strings::APP_STATUS_MODIFIERS_NONE_APPLIED.to_owned();
+            }
+            None => self.status = crate::strings::APP_STATUS_MODIFIERS_NOOP.to_owned(),
+        }
     }
 
     /// The checklist's date fix-assist: rewrite every slash-separated release date

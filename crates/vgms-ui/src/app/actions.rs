@@ -20,6 +20,13 @@ impl VgmStudioApp {
     /// dialogs with their saves, and the find dialogs.
     fn handle_edit_action(&mut self, action: EditAction) {
         match action {
+            EditAction::ApplyInstruments {
+                set,
+                edits,
+                macro_edits,
+                names,
+                selected,
+            } => self.on_apply_instruments(&set, &edits, &macro_edits, names, selected),
             EditAction::AuditHeader => self.audit_header(),
             EditAction::ConfirmFixHeader => {
                 let fixed = self.editor.fix_header();
@@ -44,11 +51,15 @@ impl VgmStudioApp {
                     self.dialogs.goto = Some(GotoDialog::new());
                 }
             }
+            EditAction::OpenInstruments {
+                merge_modulator_level,
+            } => self.on_open_instruments(merge_modulator_level),
             EditAction::OpenVgmMetadata => self.on_open_vgm_metadata(),
             EditAction::OptimizeVgm => self.on_optimize_vgm(),
             EditAction::Redo => self.on_redo(),
             EditAction::SaveGd3(tag) => self.editor.set_gd3_tag(*tag),
             EditAction::SaveVgmMetadata {
+                version,
                 loop_point,
                 loop_end,
                 loop_base,
@@ -56,6 +67,7 @@ impl VgmStudioApp {
                 volume_modifier,
             } => {
                 self.on_save_vgm_metadata(
+                    version,
                     loop_point,
                     loop_end,
                     loop_base,
@@ -221,13 +233,15 @@ impl VgmStudioApp {
 
     fn on_save_vgm_metadata(
         &mut self,
+        version: u32,
         loop_point: Option<usize>,
         loop_end: Option<usize>,
         loop_base: u8,
         loop_modifier: u8,
         volume_modifier: u8,
     ) {
-        let dropped = self.editor.set_vgm_metadata(
+        let outcome = self.editor.set_vgm_metadata(
+            Some(version),
             loop_point,
             loop_end,
             loop_base,
@@ -236,13 +250,26 @@ impl VgmStudioApp {
         );
         // The stored loop is now the marked one, so re-arm playback.
         self.push_loop_config();
-        if dropped {
+        if outcome.loop_dropped {
             self.alerts.push_back(Alert::new(
                 crate::strings::APP_LOOP_CLEARED_TITLE,
                 crate::strings::APP_LOOP_CLEARED_BODY,
             ));
-        } else {
-            self.status = crate::strings::APP_STATUS_VGM_METADATA_UPDATED.to_owned();
+        }
+        if let Some(why) = &outcome.refused {
+            self.alerts.push_back(Alert::new(
+                crate::strings::APP_VGM_FIELDS_REFUSED_TITLE,
+                crate::strings::app_vgm_fields_refused(why),
+            ));
+        }
+        if !outcome.loop_dropped && outcome.refused.is_none() {
+            self.status = match &outcome.version_changed_from {
+                Some(was) => crate::strings::app_status_vgm_version_changed(
+                    &vgms_core::vgm::header::format_version(version),
+                    was,
+                ),
+                None => crate::strings::APP_STATUS_VGM_METADATA_UPDATED.to_owned(),
+            };
         }
     }
 
@@ -292,10 +319,21 @@ impl VgmStudioApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             FileAction::Exit => self.on_exit_requested(ctx),
+            FileAction::ExportInstruments {
+                suggested_name,
+                bytes,
+            } => {
+                self.pending_saves.push_back(SavePurpose::InstrumentExport);
+                self.files.save(SaveRequest::Dialog {
+                    suggested_name,
+                    bytes,
+                });
+            }
             FileAction::Open => self.files.pick_open(),
             FileAction::OpenRenderWav => self.on_open_render_wav(),
             FileAction::OpenSplit => self.on_open_split(),
             FileAction::OpenSplitSongs => self.on_open_split_songs(),
+            FileAction::PickInstrument => self.files.pick_instrument(),
             FileAction::RenderWavSubmitted {
                 use_toggles,
                 use_panning,
@@ -600,6 +638,17 @@ impl VgmStudioApp {
     /// Playback actions: transport, seeking, and row navigation.
     fn handle_playback_action(&mut self, action: PlaybackAction) {
         match action {
+            PlaybackAction::AuditionPatch {
+                patch,
+                pitch,
+                depth,
+            } => self.audition_patch(&patch, pitch, depth),
+            PlaybackAction::KeyboardNoteOff { note } => self.keyboard_note_off(note),
+            PlaybackAction::KeyboardNoteOn { patch, note, depth } => {
+                self.keyboard_note_on(&patch, note, depth);
+            }
+            PlaybackAction::KeyboardRetouch { patch } => self.keyboard_retouch(&patch),
+            PlaybackAction::KeyboardSilence => self.keyboard_silence(),
             PlaybackAction::NextDelay => self.delay_navigate(false),
             PlaybackAction::Play => self.do_play(),
             PlaybackAction::PlaySeam => self.do_play_seam(),

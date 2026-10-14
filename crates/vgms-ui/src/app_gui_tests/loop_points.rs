@@ -566,3 +566,100 @@ fn shift_brackets_the_loop_with_the_two_mouse_buttons() {
     // ...and the right button does nothing at all.
     assert_eq!(waveform_action(7, 500, true, false), None);
 }
+
+/// An SN76489 VGM declaring `version`, its data at `header_len`, with `stream`
+/// as its commands.
+fn sized_vgm(version: u32, header_len: usize, stream: &[u8]) -> vgms_core::VgmFile {
+    fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut bytes = vec![0u8; header_len];
+    bytes[..4].copy_from_slice(b"Vgm ");
+    put_u32(&mut bytes, 0x08, version);
+    if version >= 0x150 {
+        put_u32(&mut bytes, 0x34, (header_len - 0x34) as u32);
+    }
+    put_u32(&mut bytes, 0x0C, 3_579_545); // SN76489 clock
+    bytes.extend_from_slice(stream);
+    let eof = bytes.len();
+    put_u32(&mut bytes, 0x04, (eof - 0x04) as u32);
+    vgms_core::vgm::file::read("old.vgm", &bytes).unwrap()
+}
+
+const SN_STREAM: [u8; 7] = [0x50, 0x9F, 0x62, 0x50, 0xBF, 0x62, 0x66];
+
+fn save_version(harness: &mut Harness<'static, VgmStudioApp>, version: u32, volume_modifier: u8) {
+    act(
+        harness,
+        Action::Edit(EditAction::SaveVgmMetadata {
+            version,
+            loop_point: None,
+            loop_end: None,
+            loop_base: 0,
+            loop_modifier: 0,
+            volume_modifier,
+        }),
+    );
+}
+
+#[test]
+fn raising_the_version_from_the_dialog_says_so() {
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x110, 0x40, &SN_STREAM));
+    save_version(&mut harness, 0x160, 0x20);
+
+    assert!(harness.state().alerts.is_empty());
+    assert_eq!(
+        harness.state().status,
+        "Updated VGM metadata: now v1.60 (was v1.10)."
+    );
+    let file = harness.state().editor.vgm().expect("a VGM");
+    assert_eq!(file.header.version(), 0x160);
+    assert_eq!(file.header.volume_modifier(), 0x20);
+}
+
+#[test]
+fn a_version_the_file_cannot_take_raises_an_alert() {
+    // `0x41 xx` grows an operand at 1.60, so this 1.51 file cannot cross it.
+    let stream = [0x41, 0x00, 0x50, 0x9F, 0x62, 0x66];
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x151, 0x80, &stream));
+    save_version(&mut harness, 0x160, 0x20);
+
+    assert_eq!(harness.state().alerts.len(), 1, "reported, not swallowed");
+    let file = harness.state().editor.vgm().unwrap();
+    assert_eq!(file.header.version(), 0x151);
+    assert_eq!(file.header.volume_modifier(), 0);
+}
+
+#[test]
+fn the_dialogs_version_picker_restamps_the_file_on_save() {
+    let (mut harness, _handles) = harness_with_vgm(&sized_vgm(0x151, 0x80, &SN_STREAM));
+    act(&mut harness, Action::Edit(EditAction::OpenVgmMetadata));
+    harness.run();
+
+    // A closed combo reports its selection as its value; it opens on the
+    // file's own version.
+    harness.get_by_value("1.51 (current)").click();
+    harness.run();
+    // Popup items take an accesskit pick (see the theme picker's test), which
+    // leaves the popup open; the row caption beside it dismisses it.
+    harness.get_by_label("1.71").click_accesskit();
+    harness.run();
+    harness.get_by_label("VGM version:").click();
+    harness.run();
+    harness.get_by_value("1.71");
+    harness.get_by_label("Save").click();
+    harness.run();
+
+    assert!(
+        harness.state().dialogs.vgm_metadata.is_none(),
+        "saved and closed"
+    );
+    assert_eq!(
+        harness.state().editor.vgm().unwrap().header.version(),
+        0x171
+    );
+    assert_eq!(
+        harness.state().status,
+        "Updated VGM metadata: now v1.71 (was v1.51)."
+    );
+}

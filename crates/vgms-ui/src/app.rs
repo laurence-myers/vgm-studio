@@ -22,9 +22,9 @@ use crate::action::{
 use crate::alert::{self, Alert};
 use crate::dialogs::{
     AboutDialog, BulkTagDialog, Dialogs, DroInfoDialog, FindLoopDialog, FindRegDialog,
-    Gd3TagDialog, GotoDialog, HelpDialog, LicensesDialog, RenderWavDialog, ScreenshotRenameDialog,
-    SettingsDialog, SplitDialog, SplitSongsDialog, TrackEditDialog, UnwalkableVgmDialog,
-    VgmMetadataDialog,
+    Gd3TagDialog, GotoDialog, HelpDialog, InstrumentsDialog, LicensesDialog, RenderWavDialog,
+    ScreenshotRenameDialog, SettingsDialog, SplitDialog, SplitSongsDialog, TrackEditDialog,
+    UnwalkableVgmDialog, VgmMetadataDialog,
 };
 use crate::editor::{Editor, LoadFailure, LoadReport, OptimizeVgmOutcome};
 use crate::markers::RangeMarkers;
@@ -133,6 +133,8 @@ enum SavePurpose {
     Song,
     /// A WAV rendered by File > Render to WAV.
     WavExport,
+    /// An instrument (`.opli`) or bank (`.wopl`) from the Instruments dialog.
+    InstrumentExport,
     /// One of the per-channel files from File > Split Channels.
     SplitFile,
     /// A pack project's description or playlist.
@@ -407,6 +409,16 @@ pub struct VgmStudioApp {
     /// Whether the previous frame was playing, so the frame after playback
     /// ends can display the exact final position.
     was_playing: bool,
+    /// Whether what the audio output holds is an Instruments-dialog audition
+    /// rather than the song. While it is, the cursor and the position readout
+    /// stand still -- the audition's clock is not the song's -- and
+    /// `audio_revision` is `None`, so the next Play reloads the song.
+    auditioning: bool,
+    /// The Instruments dialog's keyboard, while what the audio output holds is
+    /// the silent bed its notes are keyed into. `Some` only with
+    /// `auditioning`: the keyboard borrows the output as an audition does, for
+    /// as long as it is being played rather than for one note.
+    keyboard: Option<instruments::KeyboardSession>,
     /// The sink OS media keys (native SMTC / web media session) post transport
     /// commands into, drained each frame. A default empty sink when no platform
     /// wires it up.
@@ -461,6 +473,7 @@ mod actions;
 mod audio;
 mod frame;
 mod guards;
+mod instruments;
 mod pack;
 mod playback;
 mod settings;
@@ -489,6 +502,9 @@ pub struct E2eSnapshot {
     pub alert: Option<String>,
     /// Whether any dialog window is open.
     pub dialog_open: bool,
+    /// The MIDI notes the Instruments dialog's typing keyboard is holding,
+    /// lowest first; empty with no dialog up.
+    pub keyboard_notes: Vec<u8>,
     /// The open pack project, if any.
     pub pack: Option<E2ePackSnapshot>,
 }

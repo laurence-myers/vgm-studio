@@ -7,6 +7,8 @@ rust-version.workspace = true
 # The app half: links whatever core is most accurate, including GPL-2/LGPL
 # ones. See `licenses/README.md`.
 license = "GPL-2.0-or-later"
+# `vgmstudio-console` (the `vgmstudio.com` launcher) is the second binary.
+default-run = "vgmstudio"
 authors.workspace = true
 repository.workspace = true
 

@@ -33,6 +33,11 @@ vgms-ui.workspace = true
 vgms-pack-archive.workspace = true
 thiserror.workspace = true
 log.workspace = true
+# egui's own key and event types, for `keys`: the part of it that fills a
+# frame's key events in is tested natively, so it cannot reach them through
+# eframe, which is a wasm-only dependency below. Already in the tree via
+# vgms-ui, at the same version.
+egui.workspace = true
 
 # `zip` for reading a built archive back in the pack tests; `flate2` for the
 # codec's own gzip. The builder's gzip now lives in `vgms-pack-archive`, but both
@@ -67,6 +72,7 @@ web-sys = { version = "0.3", features = [
     "Node",
     "Event",
     "EventTarget",
+    "KeyboardEvent",
     "HtmlInputElement",
     "HtmlAnchorElement",
     "File",

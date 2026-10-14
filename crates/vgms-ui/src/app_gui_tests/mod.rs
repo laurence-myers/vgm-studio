@@ -355,6 +355,7 @@ fn other_chip_vgm_bytes(stream: &[u8], total: u32, loop_samples: u32) -> Vec<u8>
 // -- the tests, one child module per section -----------------------------
 mod channel_panning;
 mod find_loop;
+mod instruments;
 mod interaction;
 mod loop_points;
 mod menu_items;

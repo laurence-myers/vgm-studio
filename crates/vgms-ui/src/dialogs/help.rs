@@ -167,6 +167,10 @@ const SECTIONS: &[Section] = &[
                 Keys::Bound(&[menus::SET_LOOP_END]),
                 "Set the loop end just past the selected row",
             ),
+            (
+                Keys::Bound(&[menus::INSTRUMENTS]),
+                "The instruments an OPL song plays (OPL2 and OPL3 only)",
+            ),
             (Keys::Bound(&[menus::SAVE]), "Save"),
             (Keys::Bound(&[menus::SAVE_AS]), "Save as..."),
         ],
@@ -189,6 +193,40 @@ const SECTIONS: &[Section] = &[
             (
                 Keys::Text("Shift+click a row"),
                 "Extend the selection to it",
+            ),
+        ],
+    },
+    Section {
+        title: "Instruments dialog",
+        note: Some("Nothing here reaches the song until Apply to Song."),
+        rows: &[
+            (
+                Keys::Text("Drag a knob up / down"),
+                "Set its value: up raises, down lowers",
+            ),
+            (Keys::Text("Scroll over a knob"), "Step its value"),
+            (Keys::Text("Shift+drag / Shift+scroll"), "Fine adjustment"),
+            (
+                Keys::Text("Right-click / double-click a knob"),
+                "Return it to what the song plays",
+            ),
+            (
+                Keys::Text("Click the algorithm or a waveform"),
+                "Step to the next; right-click steps back",
+            ),
+            (
+                Keys::Text("Z X C V B N M , . /"),
+                "With Typing keyboard on: play C D E F G A B, and on up",
+            ),
+            (Keys::Text("S D G H J L ;"), "The sharps between them"),
+            (
+                Keys::Text("Q W E R T Y U I O P"),
+                "The same notes an octave higher",
+            ),
+            (Keys::Text("2 3 5 6 7 9 0"), "The sharps between those"),
+            (
+                Keys::Text("Hold a piano key"),
+                "Play it; slide along the strip to run along the notes",
             ),
         ],
     },

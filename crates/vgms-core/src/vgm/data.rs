@@ -1,5 +1,7 @@
 //! The VGM command stream, its GD3 tag, and the header fields we model.
 
+use crate::song::{Bank, OplType};
+
 /// The VGM commands this app understands. Anything else is a hard error -- a
 /// trimmer must not silently drop data it cannot re-encode.
 pub mod command {
@@ -48,6 +50,53 @@ pub(crate) fn append_wait(bytes: &mut Vec<u8>, samples: u64) -> usize {
         commands += 1;
     }
     commands
+}
+
+/// The VGM opcode that writes an OPL register on the given chip and bank, or
+/// `None` where the write has no chip to land on.
+#[must_use]
+pub const fn opl_write_opcode(opl_type: OplType, bank: Bank) -> Option<u8> {
+    Some(match (opl_type, bank) {
+        // A single OPL2 has one bank; a write steered to the absent second
+        // chip is dropped, as the reference's WriteReg drops it. Folding it
+        // into chip 1 instead corrupted its registers.
+        (OplType::Opl2, Bank::High) => return None,
+        (OplType::Opl2, Bank::Low) | (OplType::DualOpl2, Bank::Low) => command::YM3812,
+        (OplType::DualOpl2, Bank::High) => command::YM3812_CHIP_2,
+        (OplType::Opl3, Bank::Low) => command::YMF262_PORT_0,
+        (OplType::Opl3, Bank::High) => command::YMF262_PORT_1,
+    })
+}
+
+/// Appends a write of `value` to OPL register `reg`, with the opcode the chip
+/// and bank call for. Returns whether anything was written: a single OPL2's
+/// high bank has no chip, so a write there is nothing.
+pub fn push_opl_write(
+    out: &mut Vec<u8>,
+    opl_type: OplType,
+    bank: Bank,
+    reg: u8,
+    value: u8,
+) -> bool {
+    let Some(opcode) = opl_write_opcode(opl_type, bank) else {
+        return false;
+    };
+    out.extend_from_slice(&[opcode, reg, value]);
+    true
+}
+
+/// Re-emits a write command with only its data value replaced.
+///
+/// For every chip whose register write carries its data in the command's final
+/// byte -- the SN76489, the YM/OPL family, the AY8910 -- this is the original
+/// command's bytes with that byte swapped, so a stream rewrite needs no per-chip
+/// command encoder. A chip with 16-bit or non-trailing data must extend this.
+pub fn push_reencoded(out: &mut Vec<u8>, raw: &[u8], new: u16) {
+    debug_assert!(new <= 0xFF, "a re-encoded value is a single byte");
+    debug_assert!(!raw.is_empty(), "a decoded write has at least an opcode");
+    let split = raw.len() - 1;
+    out.extend_from_slice(&raw[..split]);
+    out.push(new as u8);
 }
 
 /// A GD3 tag: eleven strings, in this order.

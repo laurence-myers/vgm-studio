@@ -96,6 +96,7 @@ fn e2e_hook_dispatches_actions_and_reports_state() {
     assert_eq!(snap.row_count, song.len());
     assert_eq!(snap.active_tab, "editor");
     assert!(snap.pack.is_none());
+    assert!(snap.keyboard_notes.is_empty());
 
     // An enqueued action runs through the ordinary handler on the next frame.
     harness

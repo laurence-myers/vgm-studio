@@ -17,8 +17,9 @@ use vgms_core::loopfind::{Candidate, find_loops, rank};
 use vgms_core::pack::naming::track_file_name;
 use vgms_core::split_songs::{materialise, materialise_vgm};
 use vgms_synth::{
-    AudioSource, CoreChoices, Peak, SplitData, VgmRenderMix, VgmSplitOptions, WaveformBucket,
-    measure_vgm_peak_cancellable, render_vgm_waveform_progressive, split_vgm_cancellable,
+    AudioSource, CoreChoices, Peak, PeakMethod, SplitData, VgmRenderMix, VgmSplitOptions,
+    WaveformBucket, measure_vgm_peak_cancellable, render_vgm_waveform_progressive,
+    split_vgm_cancellable,
 };
 
 /// Projects a source to the VGM the one engine plays: a DRO becomes its
@@ -101,9 +102,9 @@ pub enum TaskRequest {
     VolumeScan {
         source: AudioSource,
         sample_rate: u32,
-        /// How a non-OPL engine reaches the output rate; ignored by an OPL
-        /// source, whose engine renders at the chip's own rate.
-        resampling: vgms_synth::resample::ResampleMode,
+        /// How the measured render resamples and what headroom the peak asks
+        /// for -- the Settings choice, resolved against the playback mode.
+        method: PeakMethod,
     },
     /// Measures the peak of every `(file_name, source)` at `sample_rate`, for
     /// pack mode's "Scan Volumes". One background task covers the whole pack so
@@ -112,7 +113,7 @@ pub enum TaskRequest {
         tracks: Vec<(String, AudioSource)>,
         sample_rate: u32,
         /// As on [`TaskRequest::VolumeScan`].
-        resampling: vgms_synth::resample::ResampleMode,
+        method: PeakMethod,
     },
     /// Searches the loaded document for loop candidates at least
     /// `min_len_commands` delay-stripped commands long, for the Find Loop
@@ -281,13 +282,13 @@ pub trait TaskService {
 fn measure_source(
     source: &AudioSource,
     sample_rate: u32,
-    resampling: vgms_synth::resample::ResampleMode,
+    method: PeakMethod,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<Peak> {
     measure_vgm_peak_cancellable(
         as_vgm(source)?,
         sample_rate,
-        resampling,
+        method,
         &mut |_| {},
         &mut || !is_cancelled(),
     )
@@ -379,18 +380,18 @@ pub fn run_task(
         TaskRequest::VolumeScan {
             source,
             sample_rate,
-            resampling,
+            method,
         } => {
             // A cancelled scan (the song was replaced, or a fresh scan started)
             // emits nothing, like the WAV render.
-            if let Some(peak) = measure_source(source, *sample_rate, *resampling, is_cancelled) {
+            if let Some(peak) = measure_source(source, *sample_rate, *method, is_cancelled) {
                 emit(TaskResult::Peak(peak));
             }
         }
         TaskRequest::PackVolumeScan {
             tracks,
             sample_rate,
-            resampling,
+            method,
         } => {
             let total = tracks.len();
             let mut peaks = Vec::with_capacity(total);
@@ -407,8 +408,7 @@ pub fn run_task(
                     done: index + 1,
                     total,
                 });
-                let Some(peak) = measure_source(source, *sample_rate, *resampling, is_cancelled)
-                else {
+                let Some(peak) = measure_source(source, *sample_rate, *method, is_cancelled) else {
                     return;
                 };
                 peaks.push((name.clone(), peak));
@@ -561,6 +561,12 @@ mod tests {
     use crate::test_song::tone_song;
     use vgms_synth::{measure_vgm_peak, render_vgm_waveform};
 
+    /// A non-default method, so the scans are seen to carry the one given.
+    const METHOD: PeakMethod = PeakMethod {
+        resampling: vgms_synth::resample::ResampleMode::Sinc,
+        headroom_db: 1.5,
+    };
+
     fn request(song: DroSong) -> TaskRequest {
         TaskRequest::RenderWaveform {
             source: AudioSource::Dro(Arc::new(song)),
@@ -600,11 +606,11 @@ mod tests {
     fn the_volume_scan_emits_the_songs_peak() {
         let song = tone_song();
         let file = Arc::new(opl_song_to_vgm_file(&song).unwrap());
-        let expected = measure_vgm_peak(file, 48_000, vgms_synth::resample::ResampleMode::Sinc);
+        let expected = measure_vgm_peak(file, 48_000, METHOD);
         let scan = TaskRequest::VolumeScan {
             source: AudioSource::Dro(Arc::new(song)),
             sample_rate: 48_000,
-            resampling: vgms_synth::resample::ResampleMode::Sinc,
+            method: METHOD,
         };
         let results = collect(&scan, || false);
         assert!(
@@ -648,7 +654,7 @@ mod tests {
         let scan = TaskRequest::VolumeScan {
             source: AudioSource::Vgm(sms_vgm_file()),
             sample_rate: 44_100,
-            resampling: vgms_synth::resample::ResampleMode::Sinc,
+            method: METHOD,
         };
         let results = collect(&scan, || false);
         assert!(
@@ -745,14 +751,14 @@ mod tests {
     fn the_pack_volume_scan_emits_a_peak_per_track() {
         let song = Arc::new(tone_song());
         let file = Arc::new(opl_song_to_vgm_file(&song).unwrap());
-        let expected = measure_vgm_peak(file, 48_000, vgms_synth::resample::ResampleMode::Sinc);
+        let expected = measure_vgm_peak(file, 48_000, METHOD);
         let scan = TaskRequest::PackVolumeScan {
             tracks: vec![
                 ("01.vgm".to_owned(), AudioSource::Dro(Arc::clone(&song))),
                 ("02.vgm".to_owned(), AudioSource::Dro(Arc::clone(&song))),
             ],
             sample_rate: 48_000,
-            resampling: vgms_synth::resample::ResampleMode::Sinc,
+            method: METHOD,
         };
         let results = collect(&scan, || false);
         // A progress ping precedes each track, counting up, then the peaks are

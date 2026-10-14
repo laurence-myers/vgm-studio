@@ -22,6 +22,9 @@ pub const REDO_ALT: KeyboardShortcut =
 pub const GOTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
 pub const FIND_REGISTER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
 pub const DRO_INFO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::I);
+/// E for "edit instruments": I is the DRO header's, and Ctrl+Shift+I is every
+/// browser's developer tools.
+pub const INSTRUMENTS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 pub const HELP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
 
 // The unmodified editor keys. They are consumed as plain `key_pressed` checks
@@ -63,6 +66,7 @@ pub const ALL_SHORTCUTS: &[KeyboardShortcut] = &[
     GOTO,
     FIND_REGISTER,
     DRO_INFO,
+    INSTRUMENTS,
     HELP,
     PLAY_STOP,
     DELETE_SELECTION,
@@ -132,6 +136,10 @@ pub struct MenuState {
     /// Whether the loaded song is a DRO **v2** specifically -- the only thing
     /// there is to convert down to v1.
     pub is_dro_v2: bool,
+    /// Whether the loaded song is an OPL one -- a DRO, or a VGM whose chips are
+    /// an OPL set. The Instruments item reads operator registers, which only
+    /// those have.
+    pub is_opl: bool,
     /// Whether rendering the loaded document to a WAV would produce anything:
     /// an OPL stream, or a VGM with at least one chip there is a core for. True
     /// with nothing loaded, so an empty editor's File menu looks as it always
@@ -364,6 +372,13 @@ pub fn bar(ui: &mut egui::Ui, palette: &Palette, state: &MenuState, actions: &mu
             }
             if is_vgm && enabled_item(ui, editor, "Optimize VGM", None) {
                 actions.push(Action::Edit(EditAction::OptimizeVgm));
+            }
+            // Either OPL document, DRO or VGM: the instruments are read off the
+            // register writes, which both are made of.
+            if state.is_opl && enabled_item(ui, editor, "Instruments...", Some(&INSTRUMENTS)) {
+                actions.push(Action::Edit(EditAction::OpenInstruments {
+                    merge_modulator_level: false,
+                }));
             }
             crate::theme::separator(ui, palette);
             // The three ways to take instructions out of the song, together: two

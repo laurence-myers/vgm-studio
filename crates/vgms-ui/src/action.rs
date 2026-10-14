@@ -65,6 +65,21 @@ pub enum Action {
 /// dialogs with their saves, and the find dialogs. Variants are alphabetical.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditAction {
+    /// Rewrite the song so each edited instrument plays as its replacement (the
+    /// Instruments dialog's Apply to Song). `set` is what the dialog was opened
+    /// on, which the rewrite checks is still the song's. `names` and `selected`
+    /// ride along only so the dialog can reopen as it was.
+    ApplyInstruments {
+        set: std::sync::Arc<vgms_core::opl_patch::PatchSet>,
+        edits: Vec<(
+            vgms_core::opl_patch::PatchId,
+            vgms_core::opl_patch::OplPatch,
+        )>,
+        /// The macro steps changed, beside the instruments' own registers.
+        macro_edits: Vec<vgms_core::opl_patch::rewrite::MacroEdit>,
+        names: Vec<String>,
+        selected: usize,
+    },
     /// Edit > Fix Header: audit the loaded VGM's header against its stream and
     /// offer to correct what disagrees.
     AuditHeader,
@@ -83,12 +98,20 @@ pub enum EditAction {
     OpenEditTag,
     OpenFindRegister,
     OpenGoto,
+    /// Open the Instruments dialog on the patches the OPL song plays.
+    /// `merge_modulator_level` is how the extractor is asked to tell them
+    /// apart; the dialog re-emits this to reopen itself on the other answer.
+    OpenInstruments {
+        merge_modulator_level: bool,
+    },
     OpenVgmMetadata,
     /// Strip redundant register writes and merge the delays left behind (VGM only).
     OptimizeVgm,
     Redo,
     SaveGd3(Box<Gd3Tag>),
     SaveVgmMetadata {
+        /// The version to restamp the file as (its own to keep it).
+        version: u32,
         loop_point: Option<usize>,
         /// Exclusive; `None` for the end of the song.
         loop_end: Option<usize>,
@@ -116,6 +139,12 @@ pub enum FileAction {
     /// Quit past the unsaved-changes prompt (sets the quitting flag, closes).
     ConfirmExit,
     Exit,
+    /// Save an instrument or a bank the Instruments dialog has serialised,
+    /// asking where. The dialog does the encoding, so this carries bytes.
+    ExportInstruments {
+        suggested_name: String,
+        bytes: Vec<u8>,
+    },
     /// Open the file picker for a song.
     Open,
     /// Open the Render to WAV options dialog.
@@ -124,6 +153,9 @@ pub enum FileAction {
     OpenSplit,
     /// Open the Split Songs dialog (a long capture into its per-song files).
     OpenSplitSongs,
+    /// Open the file picker for an instrument file (`.opli`) to load into the
+    /// Instruments dialog's selected slot.
+    PickInstrument,
     /// Render the song to a WAV with the chosen options applied, then offer to
     /// save it. `boost` is already resolved to `1.0` when it was switched off.
     RenderWavSubmitted {
@@ -364,6 +396,33 @@ pub enum PackAction {
 /// Variants are alphabetical.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaybackAction {
+    /// Play one OPL patch on its own, once: the Instruments dialog's Audition.
+    /// `depth` is the chip's tremolo/vibrato depth bits (`0xBD` bits 7-6), which
+    /// are not the patch's but change how its LFOs sound.
+    AuditionPatch {
+        patch: Box<vgms_core::opl_patch::OplPatch>,
+        pitch: vgms_core::opl_patch::Pitch,
+        depth: u8,
+    },
+    /// Let go of a note the Instruments dialog's keyboard is holding.
+    KeyboardNoteOff {
+        note: u8,
+    },
+    /// Key a note on the Instruments dialog's keyboard: `patch` at MIDI note
+    /// `note`, held until its `KeyboardNoteOff`. `depth` as for
+    /// `AuditionPatch`.
+    KeyboardNoteOn {
+        patch: Box<vgms_core::opl_patch::OplPatch>,
+        note: u8,
+        depth: u8,
+    },
+    /// The patch under the keyboard's held notes was edited: bring them up to
+    /// date, so a knob is heard as it turns.
+    KeyboardRetouch {
+        patch: Box<vgms_core::opl_patch::OplPatch>,
+    },
+    /// Let go of every note the keyboard is holding.
+    KeyboardSilence,
     NextDelay,
     Play,
     /// Play the loop join: `tail_length` ms before the loop end, looping, so the

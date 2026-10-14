@@ -26,8 +26,8 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use vgms_core::config::AudioConfig;
 use vgms_synth::resample::ResampleMode;
 use vgms_synth::{
-    AudioSource, ChipMuting, ChipPanning, ChipTrims, LoopConfig, LoopCount, Muting, Panning,
-    Position,
+    AudioSource, ChipMuting, ChipPanning, ChipTrims, LiveWrite, LoopConfig, LoopCount, Muting,
+    Panning, Position,
 };
 use vgms_ui::AudioService;
 
@@ -364,6 +364,40 @@ impl AudioService for WebAudioService {
             }
         };
         self.post(command);
+    }
+
+    fn write_live(&mut self, writes: &[LiveWrite]) -> bool {
+        // A note keyed into a paused song is not owed later. One keyed while
+        // the node is still being set up is: `post` queues it behind the play
+        // that asked for the node, so the first key of a session still sounds.
+        if !self.inner.borrow().playing {
+            return false;
+        }
+        // One message per run of writes to the same chip instance, in order --
+        // which for a keyboard is one message: every write is the one OPL3's.
+        let mut rest = writes;
+        while let Some(first) = rest.first() {
+            let (kind, instance) = (first.target.kind, first.target.instance);
+            let run = rest
+                .iter()
+                .take_while(|write| write.target.kind == kind && write.target.instance == instance)
+                .count();
+            let words: Vec<u16> = rest[..run]
+                .iter()
+                .flat_map(|write| [u16::from(write.target.port), write.addr, write.data])
+                .collect();
+            let array = js_sys::Uint16Array::from(&words[..]);
+            self.post(command(
+                "writeLive",
+                &[
+                    ("slug", JsValue::from_str(kind.slug())),
+                    ("instance", num(f64::from(instance))),
+                    ("writes", array.into()),
+                ],
+            ));
+            rest = &rest[run..];
+        }
+        true
     }
 
     fn is_playing(&self) -> bool {

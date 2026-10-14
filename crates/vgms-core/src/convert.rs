@@ -8,6 +8,9 @@ use crate::song::{
 use crate::util::VGM_SAMPLE_RATE;
 use crate::vgm::VgmFile;
 use crate::vgm::data::command;
+// The opcode table lives beside the commands it names; the instrument rewrite
+// emits OPL writes through it too.
+use crate::vgm::data::opl_write_opcode as write_command;
 use crate::vgm::header::offset;
 use crate::vgm::io::{put_chip_clocks, synthesise_header};
 
@@ -225,21 +228,6 @@ pub fn dro_to_vgm(song: &DroSong) -> Result<VgmFile> {
 /// If the song will not convert, or the assembled VGM does not read back.
 pub fn opl_song_to_vgm_file(song: &DroSong) -> Result<VgmFile> {
     dro_to_vgm(song)
-}
-
-/// The VGM opcode that writes an OPL register on the given chip and bank, or
-/// `None` where the write has no chip to land on.
-const fn write_command(opl_type: OplType, bank: Bank) -> Option<u8> {
-    Some(match (opl_type, bank) {
-        // A single OPL2 has one bank; a write steered to the absent second
-        // chip is dropped, as the reference's WriteReg drops it. Folding it
-        // into chip 1 instead corrupted its registers.
-        (OplType::Opl2, Bank::High) => return None,
-        (OplType::Opl2, Bank::Low) | (OplType::DualOpl2, Bank::Low) => command::YM3812,
-        (OplType::DualOpl2, Bank::High) => command::YM3812_CHIP_2,
-        (OplType::Opl3, Bank::Low) => command::YMF262_PORT_0,
-        (OplType::Opl3, Bank::High) => command::YMF262_PORT_1,
-    })
 }
 
 /// Converts a DRO v2 song to DRO v1.
