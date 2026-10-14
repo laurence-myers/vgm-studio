@@ -1,8 +1,11 @@
 # Instruction editing: edit, add, and note cut-offs
 
-Status: **planned** (2026-10-14). Nothing built yet. Follows the OPL
-instruments work (`docs/opl-instruments-2026-10/`), merged to `main` at
-`865bcae`.
+Status: **built** (2026-10-14, branch `instruction-editing-2026-10`,
+`1bc13b6..`), with the owner's answers to the questions at the end applied:
+no DRO, no hard cut, waits editable now, the keys as proposed. What building
+it changed is under [Outcome](#outcome); the decisions below are the plan as
+written. Follows the OPL instruments work (`docs/opl-instruments-2026-10/`),
+merged to `main` at `865bcae`.
 
 ## What it is for
 
@@ -250,8 +253,57 @@ with no new core code. It is left out unless asked for.
 ## Questions for the owner
 
 1. DRO support: disable (planned) or convert to VGM on edit, as the
-   instruments rewrite does?
-2. Hard cut (step 6): wanted now, later, or not at all?
-3. Wait editing: in this round, or after more chips?
+   instruments rewrite does? **Answer: no DRO support.**
+2. Hard cut (step 6): wanted now, later, or not at all? **Answer: no.**
+3. Wait editing: in this round, or after more chips? **Answer: this round.**
 4. Key choice: `Enter` / `Insert` / `Shift+Insert` / `Ctrl+K`. All four are
-   free today (checked in `menus.rs`).
+   free today (checked in `menus.rs`). **Answer: fine** -- but see the
+   Outcome: Shift+Insert could not be had.
+
+## Outcome
+
+Built as planned, steps 1-5 and 7 (step 6, the hard cut, was declined), one
+commit each, plus one the owner asked for mid-build. What changed on the way:
+
+- **Shift+Insert is Alt+Insert.** egui-winit turns Shift+Insert into a Paste
+  event on Windows (`is_paste_command`) and never reports the key, so it
+  would have done nothing on the owner's machine. Insert-below is Alt+Insert
+  (`menus::INSERT_BELOW`, consumed with the modified shortcuts).
+- **The loop rule is "joins the row beside it", not "outside".** Decision 3
+  as written made it impossible to put a row at the very start of the loop.
+  A row inserted exactly on a boundary now joins the row it was inserted next
+  to (`vgm::edit::InsertSide`, `slide_boundary`): above the loop's first row,
+  it is inside; below the row before it, outside. Same for the short loop end.
+  - One limit is the format's: a short loop end is stored in *samples*, so it
+    lands on the first row of its instant when re-read. Zero-time rows
+    inserted right at such an end read back as outside it, whichever side
+    they went in on. The editor's markers say what was asked until reload.
+- **Waits are editable** (the owner's answer to question 3). A wait row's
+  dialog takes samples, 0 to 65535, and shows the time; a wait is spelled in
+  its shortest form (`0x70`-`0x7F`, `0x62`, `0x63`, else `0x61`). Inserting
+  is still writes only.
+- **DRO: hidden, not greyed.** The Edit menu hides format-specific items for
+  the other format (its existing rule), so the three items do not appear for
+  a DRO; the keys say "Instructions can be edited in a VGM only." instead.
+  A VGM without an OPL2/OPL3 greys Insert and Cut-offs.
+- **The seam's API** is `editable_targets`, `encode_write`, `encode_wait`,
+  `write_limits` (in place of `address_range`/`value_range`), `is_editable`,
+  `cut_offs(stream, header, row)` and, from the request below,
+  `register_place` and `reaches_chip`. `StreamEdit` is a `Replace` of one row
+  or an `Insert` of rows at one place, which is all three features need.
+- **The register is described as it is typed** (owner's request, mid-build).
+  The dialog names the register, the channel and operator it acts on, and its
+  fields -- before a value is typed, with each field's value once one is --
+  and a drop-down beside the register field lists every documented register
+  of the chosen chip and port, by name and place. Addresses between operator
+  slots are left out of it and, typed, are said to be ignored by the chip.
+  The description is held at a fixed height so the dialog does not jump (it
+  did, and moved its OK button from under a kittest click).
+- **Tests**: as planned, with the rendered test in
+  `crates/vgms-app/tests/cut_offs_audio.rs` (a fast-release tone cut after
+  key-on is silent by 50 ms through the shipped cores) and the corpus test in
+  `crates/vgms-app/tests/cut_offs_corpus.rs` (ignored; needs
+  `VGMSTUDIO_VGMRIPS_CORPUS`).
+- **Not verified by hand.** Nobody has used the dialog in the running app or
+  listened to a cut-off; what is measured is the kittest GUI tests, the
+  snapshots, and the two render/corpus tests above.
