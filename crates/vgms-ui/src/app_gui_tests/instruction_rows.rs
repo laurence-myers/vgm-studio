@@ -418,6 +418,20 @@ fn ctrl_k_keys_off_what_is_sounding_and_ctrl_z_takes_it_back() {
     );
 }
 
+/// A file with no chip cut-offs can be made for says that -- not that nothing
+/// is sounding, which it cannot know.
+#[test]
+fn ctrl_k_without_an_opl_says_the_chip_cannot_be_cut() {
+    let (mut harness, _handles) = build(Some(other_chip_vgm_file()), false, false);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    assert_eq!(
+        harness.state().status,
+        crate::strings::APP_STATUS_NO_CUT_OFF_CHIP
+    );
+    assert!(!harness.state().editor.can_undo());
+}
+
 #[test]
 fn nothing_sounding_is_said_and_not_edited() {
     let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());

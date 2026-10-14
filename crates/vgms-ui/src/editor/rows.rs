@@ -198,7 +198,7 @@ impl Editor {
     /// edit, when nothing is sounding there.
     ///
     /// # Errors
-    /// If no VGM is loaded.
+    /// If no VGM is loaded, or it has no chip cut-offs can be made for.
     pub fn insert_cut_offs(&mut self) -> Result<usize, String> {
         let (at, side) = self.insert_position(InsertSide::Above);
         let file = self
@@ -208,6 +208,10 @@ impl Editor {
         let Some(stream) = file.stream() else {
             return Err(crate::strings::APP_STATUS_ROWS_VGM_ONLY.to_owned());
         };
+        // No chip to key off is not the same as nothing sounding.
+        if !edit::has_editable_target(&file.header) {
+            return Err(crate::strings::APP_STATUS_NO_CUT_OFF_CHIP.to_owned());
+        }
         let rows = edit::cut_offs(stream, &file.header, at);
         let count = rows.len();
         if count == 0 {

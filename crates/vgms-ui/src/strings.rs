@@ -104,6 +104,7 @@ pub(crate) const APP_STATUS_NO_WRITABLE_CHIP: &str =
     "Rows can be added for this VGM's own OPL2 or OPL3 only.";
 pub(crate) const APP_STATUS_INSERT_WRITES_ONLY: &str = "Only a register write can be inserted.";
 pub(crate) const APP_STATUS_NOTHING_SOUNDING: &str = "No voice is sounding here.";
+pub(crate) const APP_STATUS_NO_CUT_OFF_CHIP: &str = "Cut-offs are made for OPL2 and OPL3 only.";
 
 /// The status after Insert Note Cut-offs added `count` key-off writes (the
 /// drums share one).
