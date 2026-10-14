@@ -1,6 +1,5 @@
-//! Edit Instruction: the key, the dialog, and what it does to the song.
-//! (kittest cannot double-click, so the table's double-click is not driven
-//! here; it emits the same action Enter does.)
+//! Edit Instruction, Insert Instruction and Insert Note Cut-offs: the keys,
+//! the gestures, the dialog, and what they do to the song.
 
 use egui::accesskit::Role;
 
@@ -73,6 +72,54 @@ fn enter_edits_the_selected_row_and_ctrl_z_puts_it_back() {
         harness.state().editor.save_bytes().unwrap(),
         instruments_vgm_bytes()
     );
+}
+
+/// Two presses of the primary button at `pos` in one frame, with
+/// `modifiers` held: egui reads the second as a double-click.
+fn double_click(
+    harness: &mut Harness<'static, VgmStudioApp>,
+    pos: egui::Pos2,
+    modifiers: Modifiers,
+) {
+    let events = &mut harness.input_mut().events;
+    events.push(egui::Event::PointerMoved(pos));
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            });
+        }
+    }
+    harness.input_mut().modifiers = modifiers;
+    harness.run();
+    harness.input_mut().modifiers = Modifiers::NONE;
+    harness.run();
+}
+
+/// Double-clicking a row opens it -- with Ctrl held too, which toggles the
+/// row on and off again on the way and so must not leave it unselected.
+#[test]
+fn double_clicking_a_row_edits_it_whatever_the_modifiers() {
+    for modifiers in [Modifiers::NONE, Modifiers::COMMAND] {
+        let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+        harness.state_mut().editor.selection.select_only(2);
+        harness.run();
+        let row = harness.get_by_label("0x0001").rect().center();
+        double_click(&mut harness, row, modifiers);
+        assert!(
+            harness.state().dialogs.instruction.is_some(),
+            "{modifiers:?}: {}",
+            harness.state().status
+        );
+        assert_eq!(
+            harness.state().editor.selection.iter().collect::<Vec<_>>(),
+            [1],
+            "{modifiers:?}"
+        );
+    }
 }
 
 #[test]

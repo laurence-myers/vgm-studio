@@ -173,6 +173,12 @@ fn instruction_row(
     });
 
     let response = row.response();
+    if response.double_clicked() {
+        // The gesture for editing this row. Its second click must not be read
+        // as a toggle: with Ctrl held, the pair would leave the row unselected.
+        editor.selection.select_only(index);
+        return true;
+    }
     if response.clicked() {
         let modifiers = response.ctx.input(|i| i.modifiers);
         editor.selection.click(
@@ -183,7 +189,7 @@ fn instruction_row(
             },
         );
     }
-    response.double_clicked()
+    false
 }
 
 /// A fold's summary row: a disclosure chevron and the run's count in the
