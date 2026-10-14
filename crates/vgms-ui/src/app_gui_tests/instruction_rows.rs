@@ -268,6 +268,28 @@ fn the_second_port_of_an_opl3_can_be_chosen() {
     assert_eq!(row_bytes(&harness, 0), [0x5F, 0x04, 0x00]);
 }
 
+/// The register can be picked by what it does rather than typed by number.
+#[test]
+fn a_register_can_be_picked_by_name() {
+    let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());
+    harness.state_mut().editor.selection.select_only(0);
+    harness.key_press(Key::Insert);
+    harness.run();
+    harness
+        .get_by(|node| node.role() == Role::ComboBox && node.value().as_deref() == Some(""))
+        .click();
+    harness.run();
+    // Near the top of the list, so on screen without scrolling it.
+    harness
+        .get_by_label("20  Tremolo / Vibrato / Sustain / KSR / Frequency Multiplication Factor, channel 1, modulator")
+        .click();
+    harness.run();
+    retype(&mut harness, 1, "1");
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(row_bytes(&harness, 0), [0x5E, 0x20, 0x01]);
+}
+
 #[test]
 fn a_vgm_without_an_opl_has_nothing_to_insert() {
     let (mut harness, _handles) = build(Some(other_chip_vgm_file()), false, false);

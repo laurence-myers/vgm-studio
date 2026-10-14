@@ -33,7 +33,11 @@
 
 use crate::chip_state::{Cell, ChipState};
 use crate::error::{Error, Result};
-use crate::opl_patch::slots::{KEY_ON, KEY_ON_BIT, RHYTHM_BIT};
+use crate::opl_patch::slots::{
+    ChannelId, FEEDBACK_CONNECTION, FREQUENCY_LOW, KEY_ON, KEY_ON_BIT, OPERATOR_REGISTERS,
+    RHYTHM_BIT, slot_owner,
+};
+use crate::song::Bank;
 use crate::vgm::data::command;
 use crate::vgm::header::{ChipKind, VgmHeader};
 use crate::vgm::stream::{ChipTarget, END_OF_DATA, VgmCommand, VgmStream, command_size};
@@ -134,6 +138,61 @@ pub fn encode_wait(samples: u32) -> Option<Box<[u8]>> {
             Box::new([command::WAIT, low, high])
         }
     })
+}
+
+/// Where register `addr` of `target` acts, for a reader: `"channel 4"`,
+/// `"channel 2, carrier"`, or `None` for a register that belongs to the whole
+/// chip (or a chip this module does not map).
+#[must_use]
+pub fn register_place(target: ChipTarget, addr: u16) -> Option<String> {
+    match target.kind {
+        ChipKind::Ym3812 | ChipKind::Ymf262 => opl_register_place(target.port, addr),
+        _ => None,
+    }
+}
+
+/// Whether a write to register `addr` of `target` reaches anything. False
+/// for the OPL's operator-group addresses that are no operator's (`0x26`,
+/// `0x27`, `0x2E`, ...): the chip ignores them. True for any chip this module
+/// does not map.
+#[must_use]
+pub fn reaches_chip(target: ChipTarget, addr: u16) -> bool {
+    match target.kind {
+        ChipKind::Ym3812 | ChipKind::Ymf262 => {
+            operator_offset(addr).is_none_or(|offset| slot_owner(offset).is_some())
+        }
+        _ => true,
+    }
+}
+
+/// `addr`'s offset into the OPL operator group it falls in, if any. Each
+/// group spans 0x20 addresses (0xE0's runs to the top).
+fn operator_offset(addr: u16) -> Option<u8> {
+    let addr = u8::try_from(addr).ok()?;
+    OPERATOR_REGISTERS
+        .iter()
+        .find_map(|&base| addr.checked_sub(base).filter(|&offset| offset < 0x20))
+}
+
+/// An OPL's: the operator groups name a channel and its operator, the
+/// channel groups a channel. Port 1 of an OPL3 holds channels 10 to 18.
+fn opl_register_place(port: u8, addr: u16) -> Option<String> {
+    let addr = u8::try_from(addr).ok()?;
+    let bank = Bank::from_bit(port);
+    let channel = |index: u8| ChannelId::new(bank, index).number();
+    if let Some(offset) = operator_offset(u16::from(addr)) {
+        let (index, operator) = slot_owner(offset)?;
+        let operator = if operator == 0 {
+            "modulator"
+        } else {
+            "carrier"
+        };
+        return Some(format!("channel {}, {operator}", channel(index)));
+    }
+    [FREQUENCY_LOW, KEY_ON, FEEDBACK_CONNECTION]
+        .into_iter()
+        .find(|&base| (base..base + OPL_CHANNELS as u8).contains(&addr))
+        .map(|base| format!("channel {}", channel(addr - base)))
 }
 
 /// Whether a row holding `command` can be edited: a wait, or a write to a
@@ -366,6 +425,35 @@ mod tests {
         assert_eq!(&*encode_wait(735).unwrap(), [0x62]);
         assert_eq!(&*encode_wait(0).unwrap(), [0x61, 0, 0]);
         assert!(encode_wait(MAX_WAIT + 1).is_none());
+    }
+
+    #[test]
+    fn an_opl_register_names_its_channel_and_operator() {
+        let opl2 = target(ChipKind::Ym3812, 0, 0);
+        let opl3_high = target(ChipKind::Ymf262, 0, 1);
+        let place = |target, addr| register_place(target, addr);
+        assert_eq!(place(opl2, 0x20).as_deref(), Some("channel 1, modulator"));
+        assert_eq!(place(opl2, 0x43).as_deref(), Some("channel 1, carrier"));
+        assert_eq!(place(opl2, 0x95).as_deref(), Some("channel 9, carrier"));
+        assert_eq!(place(opl2, 0xA8).as_deref(), Some("channel 9"));
+        assert_eq!(place(opl2, 0xB3).as_deref(), Some("channel 4"));
+        assert_eq!(place(opl2, 0xC0).as_deref(), Some("channel 1"));
+        assert_eq!(place(opl3_high, 0xB0).as_deref(), Some("channel 10"));
+        assert_eq!(
+            place(opl3_high, 0xE8).as_deref(),
+            Some("channel 13, modulator")
+        );
+        // The chip-wide registers, and the gaps between operator slots.
+        assert_eq!(place(opl2, 0xBD), None);
+        assert_eq!(place(opl2, 0x01), None);
+        assert_eq!(place(opl2, 0x26), None);
+        assert_eq!(place(target(ChipKind::Ym2612, 0, 0), 0x30), None);
+
+        assert!(!reaches_chip(opl2, 0x26), "between operator slots");
+        assert!(!reaches_chip(opl2, 0xFF));
+        assert!(reaches_chip(opl2, 0x35));
+        assert!(reaches_chip(opl2, 0xBD));
+        assert!(reaches_chip(target(ChipKind::Ym2612, 0, 0), 0x26));
     }
 
     #[test]

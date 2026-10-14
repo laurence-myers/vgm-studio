@@ -1097,6 +1097,8 @@ pub(crate) const INSTRUCTION_BAD_REGISTER: &str = "The register is not a hex num
 pub(crate) const INSTRUCTION_BAD_VALUE: &str = "The value is not a hex number in range.";
 pub(crate) const INSTRUCTION_BAD_WAIT: &str = "A wait is 0 to 65535 samples.";
 pub(crate) const INSTRUCTION_UNDOCUMENTED: &str = "An undocumented register.";
+pub(crate) const INSTRUCTION_IGNORED_REGISTER: &str =
+    "No operator has this address; the chip ignores it.";
 
 // ============================================================================
 // dialogs/help.rs
