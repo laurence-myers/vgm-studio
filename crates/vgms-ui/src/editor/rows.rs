@@ -162,7 +162,7 @@ impl Editor {
             .as_mut()
             .ok_or(crate::strings::APP_STATUS_ROWS_VGM_ONLY)?;
         if at > file.len() {
-            return Err(crate::strings::APP_STATUS_ROW_NOT_EDITABLE.to_owned());
+            return Err(crate::strings::APP_STATUS_ROW_GONE.to_owned());
         }
         let bytes = value
             .encode()
@@ -624,6 +624,25 @@ mod tests {
         editor.selection.select_only(0);
         assert_eq!(editor.insert_cut_offs(), Ok(0));
         assert!(!editor.can_undo());
+    }
+
+    /// A place past the end is said to be gone, not blamed on the kind of row.
+    #[test]
+    fn an_insert_past_the_end_says_so() {
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        let len = editor.len();
+        assert_eq!(
+            editor.insert_row(
+                len + 1,
+                InsertSide::Above,
+                RowValue::Write {
+                    target: ymf262(0),
+                    addr: 0xB0,
+                    data: 0
+                }
+            ),
+            Err(crate::strings::APP_STATUS_ROW_GONE.to_owned())
+        );
     }
 
     /// A write can be moved only to a chip the file declares (or kept on its
