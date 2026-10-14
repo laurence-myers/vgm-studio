@@ -363,30 +363,32 @@ impl VgmFile {
             return false;
         };
         let before = stream.len();
-        // Where the loop was, and where the deletion leaves it -- both the point
-        // and any deliberately-short end, captured before the stream changes.
-        let loop_index = self.loop_index();
-        let loop_end = self.loop_end_index();
         let mut sorted: Vec<usize> = indices.iter().copied().filter(|&i| i < before).collect();
         sorted.sort_unstable();
         sorted.dedup();
         if sorted.is_empty() {
             return false;
         }
+        // Where the loop was -- the point and any deliberately-short end --
+        // and what the header claims, captured before the stream changes.
+        let claims = self.header_claims();
 
         let VgmBody::Commands(stream) = &mut self.body else {
             unreachable!("checked above");
         };
         stream.delete_many(&sorted);
         let surviving = stream.len();
-        let total = stream.total_samples();
 
-        let moved =
-            loop_index.and_then(|index| slide_index_past_deletion(index, &sorted, surviving));
-        let moved_end = loop_end.and_then(|end| slide_index_past_deletion(end, &sorted, surviving));
+        let moved = claims
+            .loop_index
+            .and_then(|index| slide_index_past_deletion(index, &sorted, surviving));
+        let moved_end = claims
+            .loop_end
+            .and_then(|end| slide_index_past_deletion(end, &sorted, surviving));
         // Deleting the entire loop body leaves `moved == moved_end` -- a
-        // zero-sample loop, which `repatch_header` clears.
-        self.repatch_header(moved, moved_end, total);
+        // zero-sample loop, which `repatch_header` (inside) clears. The
+        // lengths move by the time deleted, as a splice's do.
+        self.move_header(&claims, moved, moved_end);
         self.refresh_opl();
         true
     }
@@ -736,15 +738,43 @@ impl VgmFile {
         found
     }
 
-    /// Puts commands back where they were, for undo.
+    /// Undoes a [`Self::delete_commands`]: puts `entries` back where they
+    /// were, and the header with them. `before` and `after` are the header's
+    /// [`stream_fields`](VgmHeader::stream_fields) on either side of the
+    /// delete.
     ///
-    /// The header is *not* repatched here: its exact previous values are
-    /// restored by the undo command, which captured them, rather than
-    /// recomputed -- a loop point that was itself deleted slid onto its
-    /// successor, and no arithmetic can slide it back.
-    pub fn insert_commands(&mut self, entries: &[(usize, Box<[u8]>)]) {
+    /// While the header still holds `after`, `before` goes back verbatim --
+    /// a loop point that was itself deleted slid onto its successor, and no
+    /// arithmetic can slide it back. When something has changed those fields
+    /// since (see [`Self::unsplice`]), the loop instead slides forward past
+    /// the rows put back and the lengths regain the time deleted.
+    pub fn undelete(
+        &mut self,
+        entries: &[(usize, Box<[u8]>)],
+        before: StreamFields,
+        after: StreamFields,
+    ) {
+        let untouched = self.header.stream_fields() == after;
+        let claims = self.header_claims();
         if let VgmBody::Commands(stream) = &mut self.body {
             stream.insert_many(entries);
+        }
+        if untouched {
+            self.header.restore_stream_fields(before);
+        } else {
+            // Row `index` of the shorter stream is the `index`-th row that
+            // survived the delete.
+            let put_back = |mut index: usize| {
+                for &(at, _) in entries {
+                    if at <= index {
+                        index += 1;
+                    }
+                }
+                index
+            };
+            let loop_index = claims.loop_index.map(put_back);
+            let loop_end = claims.loop_end.map(put_back);
+            self.move_header(&claims, loop_index, loop_end);
         }
         self.refresh_opl();
     }
@@ -2075,6 +2105,42 @@ mod tests {
 
         undo.undo(&mut file);
         assert_eq!(file.header.total_samples(), 12_345 + 19_999);
+        assert_eq!(file.header.loop_samples(), Some(20_000));
+    }
+
+    /// Deleting keeps the header's own claims the way a splice does: a
+    /// write deleted (no time) leaves a loop length a sample off its stream
+    /// as it was.
+    #[test]
+    fn a_delete_moves_the_headers_lengths_by_its_own_time_only() {
+        let mut bytes = trimmable();
+        put_u32(&mut bytes, offset::TOTAL_SAMPLES, 29_999);
+        put_u32(&mut bytes, offset::LOOP_NUM_SAMPLES, 19_999);
+        let mut file = read("t.vgm", &bytes).unwrap();
+        file.delete_commands(&[4]); // the last write, inside the loop
+        assert_eq!(file.header.total_samples(), 29_999);
+        assert_eq!(file.header.loop_samples(), Some(19_999));
+        file.delete_commands(&[3]); // the loop's wait
+        assert_eq!(file.header.total_samples(), 9_999);
+        assert_eq!(file.header.loop_samples(), Some(0));
+    }
+
+    /// Undoing a delete after the header grew keeps the loop on its row, as
+    /// undoing a splice does.
+    #[test]
+    fn undoing_a_delete_after_the_header_grew_keeps_the_loop() {
+        use crate::undo::{DeleteCommands, UndoController};
+
+        let mut file = read("t.vgm", &trimmable_short_header()).unwrap();
+        let mut undo = UndoController::new();
+        undo.execute(Box::new(DeleteCommands::new([0])), &mut file);
+        assert_eq!(file.loop_index(), Some(1));
+        file = crate::vgm::version::retarget(&file, 0x161).unwrap();
+        assert_eq!(file.header.data_start(), 0x80);
+
+        undo.undo(&mut file);
+        assert_eq!(file.len(), 5);
+        assert_eq!(file.loop_index(), Some(2), "the loop is still on its row");
         assert_eq!(file.header.loop_samples(), Some(20_000));
     }
 

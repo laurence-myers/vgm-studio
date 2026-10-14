@@ -226,12 +226,15 @@ pub struct DeleteCommands {
     indices: Vec<usize>,
     /// The removed commands, ascending by index. Captured on `apply`.
     deleted: Vec<InsertEntry>,
-    /// The header's derived fields before the delete, restored verbatim on
-    /// revert -- exact, where sliding the loop index back would not be (a loop
-    /// point that was itself deleted cannot be recovered by arithmetic).
-    previous_loop: Option<usize>,
-    previous_loop_samples: u32,
-    previous_total_samples: u32,
+    /// The header's stream fields before and after the delete. Restored
+    /// verbatim on revert while the header still holds the second -- exact,
+    /// where sliding the loop index back would not be (a loop point that was
+    /// itself deleted cannot be recovered by arithmetic). See
+    /// [`VgmFile::undelete`].
+    fields: Option<(
+        crate::vgm::header::StreamFields,
+        crate::vgm::header::StreamFields,
+    )>,
 }
 
 impl DeleteCommands {
@@ -260,9 +263,7 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
 
     fn apply(&mut self, file: &mut VgmFile) {
         self.indices.retain(|&index| index < file.len());
-        self.previous_loop = file.header.loop_offset();
-        self.previous_loop_samples = file.header.loop_samples().unwrap_or(0);
-        self.previous_total_samples = file.header.total_samples();
+        let before = file.header.stream_fields();
 
         self.deleted = match file.stream() {
             Some(stream) => self
@@ -279,13 +280,13 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
         };
 
         file.delete_commands(&self.indices);
+        self.fields = Some((before, file.header.stream_fields()));
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
-        file.insert_commands(&self.deleted);
-        file.header
-            .set_loop(self.previous_loop, self.previous_loop_samples);
-        file.header.set_total_samples(self.previous_total_samples);
+        if let Some((before, after)) = self.fields.take() {
+            file.undelete(&self.deleted, before, after);
+        }
     }
 }
 
