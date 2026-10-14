@@ -861,6 +861,33 @@ impl VgmStream {
         self.reindex();
     }
 
+    /// Swaps command `index` for `bytes`, which must be exactly one command,
+    /// and returns the bytes it replaced. The two may differ in length (a
+    /// short wait edited into a long one).
+    pub(crate) fn replace(&mut self, index: usize, bytes: &[u8]) -> Box<[u8]> {
+        let start = self.byte_offset(index).expect("an index inside the stream");
+        let end = self
+            .byte_offset(index + 1)
+            .expect("an index inside the stream");
+        let old: Box<[u8]> = self
+            .data
+            .splice(start..end, bytes.iter().copied())
+            .collect();
+        self.reindex();
+        old
+    }
+
+    /// Inserts `rows`, one command each, so that the first becomes command
+    /// `at`. `at == len()` puts them before the end marker.
+    pub(crate) fn insert_rows(&mut self, at: usize, rows: &[Box<[u8]>]) {
+        let entries: Vec<InsertEntry> = rows
+            .iter()
+            .enumerate()
+            .map(|(offset, bytes)| (at + offset, bytes.clone()))
+            .collect();
+        self.insert_many(&entries);
+    }
+
     /// Re-walks the stream after a splice.
     fn reindex(&mut self) {
         let rebuilt = Self::parse(std::mem::take(&mut self.data), self.version)

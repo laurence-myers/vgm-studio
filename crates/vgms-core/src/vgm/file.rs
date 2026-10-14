@@ -34,6 +34,7 @@ use crate::error::{Error, Result};
 use crate::song::{OplType, slide_index_past_deletion};
 use crate::vgm::ChipKind;
 use crate::vgm::data::{Gd3Tag, VgmMeta};
+use crate::vgm::edit::StreamEdit;
 use crate::vgm::header::{LEGACY_DATA_START, VgmHeader, offset, widen_offset};
 use crate::vgm::io::{is_gzipped, parse_gd3_tag, write_gd3_tag};
 use crate::vgm::projection::{OplProjection, opl_type_of};
@@ -745,6 +746,89 @@ impl VgmFile {
         if let VgmBody::Commands(stream) = &mut self.body {
             stream.insert_many(entries);
         }
+        self.refresh_opl();
+    }
+
+    /// Changes one row, or adds rows, and brings the header into step: the
+    /// sample total, and the loop's offset and length. The loop point and a
+    /// deliberately short loop end stay on the rows they were on; rows
+    /// inserted on a boundary go to the side [`InsertSide`] names (see
+    /// [`vgm::edit`](crate::vgm::edit)).
+    ///
+    /// Returns the bytes a [`StreamEdit::Replace`] took out (nothing for an
+    /// insert), which is what [`Self::unsplice`] needs to put them back.
+    ///
+    /// # Errors
+    /// If the stream did not walk, a row index is out of range, or a row's
+    /// bytes are not exactly one command. Nothing is changed then.
+    ///
+    /// [`InsertSide`]: crate::vgm::InsertSide
+    pub fn splice(&mut self, edit: &StreamEdit) -> Result<Option<Box<[u8]>>> {
+        let Some(stream) = self.body.stream() else {
+            return Err(Error::file("this VGM's commands could not be read"));
+        };
+        let len = stream.len();
+        let version = stream.version();
+        match edit {
+            StreamEdit::Replace { index, bytes } => {
+                if *index >= len {
+                    return Err(Error::file("no such row"));
+                }
+                crate::vgm::edit::check_command(bytes, version)?;
+            }
+            StreamEdit::Insert { at, rows, .. } => {
+                if *at > len {
+                    return Err(Error::file("no such row"));
+                }
+                if rows.is_empty() {
+                    return Err(Error::file("no rows to insert"));
+                }
+                for row in rows {
+                    crate::vgm::edit::check_command(row, version)?;
+                }
+            }
+        }
+        let loop_index = self.loop_index();
+        let loop_end = self.loop_end_index();
+
+        let VgmBody::Commands(stream) = &mut self.body else {
+            unreachable!("checked above");
+        };
+        let (removed, loop_index, loop_end) = match edit {
+            StreamEdit::Replace { index, bytes } => {
+                (Some(stream.replace(*index, bytes)), loop_index, loop_end)
+            }
+            StreamEdit::Insert { at, rows, side } => {
+                stream.insert_rows(*at, rows);
+                let slide = |boundary: usize| {
+                    crate::vgm::edit::slide_boundary(boundary, *at, rows.len(), *side)
+                };
+                (None, loop_index.map(slide), loop_end.map(slide))
+            }
+        };
+        let total = stream.total_samples();
+        self.repatch_header(loop_index, loop_end, total);
+        self.refresh_opl();
+        Ok(removed)
+    }
+
+    /// Undoes a [`Self::splice`]: `removed` is what it returned, and `header`
+    /// the header as it was before, restored verbatim -- exact, where working
+    /// the loop back out would not be.
+    pub fn unsplice(&mut self, edit: &StreamEdit, removed: Option<&[u8]>, header: VgmHeader) {
+        if let VgmBody::Commands(stream) = &mut self.body {
+            match (edit, removed) {
+                (StreamEdit::Replace { index, .. }, Some(bytes)) => {
+                    stream.replace(*index, bytes);
+                }
+                (StreamEdit::Insert { at, rows, .. }, _) => {
+                    let added: Vec<usize> = (*at..*at + rows.len()).collect();
+                    stream.delete_many(&added);
+                }
+                (StreamEdit::Replace { .. }, None) => {}
+            }
+        }
+        self.header = header;
         self.refresh_opl();
     }
 
@@ -1510,6 +1594,226 @@ mod tests {
 
         undo.undo(&mut file);
         assert_eq!(write(&file).unwrap(), original);
+    }
+
+    // -- splicing rows in -----------------------------------------------------
+
+    use crate::vgm::edit::{InsertSide, StreamEdit};
+
+    fn insert(at: usize, rows: &[&[u8]], side: InsertSide) -> StreamEdit {
+        StreamEdit::Insert {
+            at,
+            rows: rows.iter().map(|row| Box::from(*row)).collect(),
+            side,
+        }
+    }
+
+    fn replace(index: usize, bytes: &[u8]) -> StreamEdit {
+        StreamEdit::Replace {
+            index,
+            bytes: Box::from(bytes),
+        }
+    }
+
+    /// Changing a write's value swaps its one data byte and nothing else.
+    #[test]
+    fn replacing_a_write_changes_only_its_bytes() {
+        let original = trimmable();
+        let mut file = read("t.vgm", &original).unwrap();
+        let removed = file.splice(&replace(0, &[0x52, 0x28, 0x0F])).unwrap();
+        assert_eq!(removed.as_deref(), Some(&[0x52, 0x28, 0xF0][..]));
+
+        let written = write(&file).unwrap();
+        let differing: Vec<usize> = (0..original.len())
+            .filter(|&at| written[at] != original[at])
+            .collect();
+        assert_eq!(written.len(), original.len());
+        assert_eq!(differing, [0x100 + 2], "the data byte alone");
+    }
+
+    /// A wait edited longer moves the song's length, and the loop's when it
+    /// is inside it; edited from short to long form, it moves later offsets.
+    #[test]
+    fn replacing_a_wait_retimes_the_song_and_the_loop() {
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        file.splice(&replace(3, &[0x61, 0x30, 0x75])).unwrap(); // 30000
+        assert_eq!(file.header.total_samples(), 40_000);
+        assert_eq!(file.header.loop_samples(), Some(30_000));
+        assert_eq!(file.loop_index(), Some(2));
+
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        file.splice(&replace(1, &[0x70])).unwrap(); // wait 1, two bytes shorter
+        assert_eq!(file.header.total_samples(), 20_001);
+        assert_eq!(file.header.loop_samples(), Some(20_000));
+        assert_eq!(file.loop_index(), Some(2));
+        assert_eq!(file.header.loop_offset(), Some(0x100 + 4));
+    }
+
+    #[test]
+    fn a_row_inserted_on_the_loop_point_joins_the_row_beside_it() {
+        // Above the loop's first row: in the loop, which now starts with it.
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        file.splice(&insert(2, &[&[0x52, 0x28, 0x01]], InsertSide::Above))
+            .unwrap();
+        assert_eq!(file.len(), 6);
+        assert_eq!(file.loop_index(), Some(2));
+        assert_eq!(
+            file.stream().unwrap().raw_command(2),
+            Some(&[0x52, 0x28, 0x01][..])
+        );
+
+        // Below the row before it: outside, and the loop still starts on its
+        // own row.
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        file.splice(&insert(2, &[&[0x52, 0x28, 0x01]], InsertSide::Below))
+            .unwrap();
+        assert_eq!(file.loop_index(), Some(3));
+        assert_eq!(
+            file.stream().unwrap().raw_command(3),
+            Some(&[0x50, 0x9F][..])
+        );
+
+        // A write takes no time, so neither length moves.
+        assert_eq!(file.header.total_samples(), 30_000);
+        assert_eq!(file.header.loop_samples(), Some(20_000));
+        let reread = read("t.vgm", &write(&file).unwrap()).unwrap();
+        assert_eq!(reread.loop_index(), Some(3));
+    }
+
+    #[test]
+    fn rows_go_in_before_the_end_marker() {
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        file.splice(&insert(
+            5,
+            &[&[0x52, 0x28, 0x01], &[0x71]],
+            InsertSide::Below,
+        ))
+        .unwrap();
+        assert_eq!(file.len(), 7);
+        assert_eq!(file.header.total_samples(), 30_002);
+        assert_eq!(
+            file.header.loop_samples(),
+            Some(20_002),
+            "the loop ran to the end"
+        );
+        assert!(file.body.raw().ends_with(&[0x52, 0x28, 0x01, 0x71, 0x66]));
+    }
+
+    /// A loop that stops short keeps stopping on its own row, whichever side
+    /// of it rows go in.
+    #[test]
+    fn a_short_loop_end_stays_on_its_row() {
+        // Rows: 0 write, 1 wait 100, 2 write <- loop, 3 wait 200,
+        // 4 write <- end, 5 wait 300.
+        let stream: &[u8] = &[
+            0x5A, 0x20, 0x01, 0x61, 100, 0, 0x5A, 0x20, 0x02, 0x61, 200, 0, 0x5A, 0x20, 0x03, 0x61,
+            0x2C, 0x01, 0x66,
+        ];
+        let base = {
+            let mut bytes = vec![0u8; 0x100];
+            bytes[..4].copy_from_slice(crate::vgm::io::MAGIC);
+            put_u32(&mut bytes, offset::VERSION, 0x161);
+            put_u32(
+                &mut bytes,
+                offset::DATA_OFFSET,
+                (0x100 - offset::DATA_OFFSET) as u32,
+            );
+            put_u32(&mut bytes, ChipKind::Ym3812.clock_offset(), 3_579_545);
+            put_u32(&mut bytes, offset::TOTAL_SAMPLES, 600);
+            bytes.extend_from_slice(stream);
+            let eof = bytes.len();
+            put_u32(&mut bytes, offset::EOF, (eof - offset::EOF) as u32);
+            let mut file = read("s.vgm", &bytes).unwrap();
+            file.set_loop_rows(Some(2), Some(4));
+            file
+        };
+        assert_eq!(base.loop_end_index(), Some(4));
+        assert_eq!(base.header.loop_samples(), Some(200));
+
+        for (at, side, end) in [
+            (1, InsertSide::Above, 5),
+            (3, InsertSide::Above, 5),
+            (4, InsertSide::Below, 5),
+            (4, InsertSide::Above, 4),
+            (5, InsertSide::Above, 4),
+        ] {
+            let mut file = base.clone();
+            file.splice(&insert(at, &[&[0x71]], side)).unwrap();
+            assert_eq!(file.loop_end_index(), Some(end), "at {at} {side:?}");
+            let inside = usize::from(at > 2 && end == 5) * 2;
+            assert_eq!(
+                file.header.loop_samples(),
+                Some(200 + inside as u32),
+                "at {at} {side:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_splice_that_is_not_one_command_is_refused() {
+        let original = trimmable();
+        let mut file = read("t.vgm", &original).unwrap();
+        assert!(file.splice(&replace(9, &[0x71])).is_err(), "no such row");
+        assert!(
+            file.splice(&replace(0, &[0x52, 0x28])).is_err(),
+            "cut short"
+        );
+        assert!(
+            file.splice(&replace(0, &[0x71, 0x71])).is_err(),
+            "two commands"
+        );
+        assert!(
+            file.splice(&insert(6, &[&[0x71]], InsertSide::Above))
+                .is_err()
+        );
+        assert!(file.splice(&insert(0, &[], InsertSide::Above)).is_err());
+        assert!(
+            file.splice(&insert(0, &[&[0x66]], InsertSide::Above))
+                .is_err()
+        );
+        assert_eq!(write(&file).unwrap(), original, "nothing was changed");
+    }
+
+    #[test]
+    fn a_splice_is_undoable_back_to_the_original_bytes() {
+        use crate::undo::{SpliceCommands, UndoController};
+
+        let original = trimmable();
+        for edit in [
+            replace(3, &[0x70]),
+            replace(2, &[0x50, 0x80]),
+            insert(
+                2,
+                &[&[0x52, 0x28, 0x01], &[0x61, 0x00, 0x01]],
+                InsertSide::Above,
+            ),
+            insert(2, &[&[0x52, 0x28, 0x01]], InsertSide::Below),
+            insert(5, &[&[0x71]], InsertSide::Below),
+        ] {
+            let mut file = read("t.vgm", &original).unwrap();
+            let mut undo = UndoController::new();
+            undo.execute(
+                Box::new(SpliceCommands::new("Edit", edit.clone())),
+                &mut file,
+            );
+            let edited = write(&file).unwrap();
+            assert_ne!(edited, original, "{edit:?}");
+
+            undo.undo(&mut file);
+            assert_eq!(write(&file).unwrap(), original, "undo of {edit:?}");
+            undo.redo(&mut file);
+            assert_eq!(write(&file).unwrap(), edited, "redo of {edit:?}");
+        }
+    }
+
+    /// An OPL write added to an OPL file leaves it an OPL file.
+    #[test]
+    fn an_opl_write_spliced_into_an_opl_file_keeps_it_opl() {
+        let mut file = read("lsl3.vgm", VGM_FIXTURE).unwrap();
+        assert!(file.is_opl());
+        file.splice(&insert(0, &[&[0x5A, 0xB0, 0x00]], InsertSide::Above))
+            .unwrap();
+        assert!(file.is_opl());
     }
 
     // -- crop and delete-region ---------------------------------------------
