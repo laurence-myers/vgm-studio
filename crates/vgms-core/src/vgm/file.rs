@@ -779,9 +779,10 @@ impl VgmFile {
     pub fn undelete(
         &mut self,
         entries: &[(usize, Box<[u8]>)],
-        before: StreamFields,
-        after: StreamFields,
+        fields: (StreamFields, StreamFields),
+        rows: (LoopRows, LoopRows),
     ) {
+        let (before, after) = fields;
         let untouched = self.header.stream_fields() == after;
         let claims = self.header_claims();
         if let VgmBody::Commands(stream) = &mut self.body {
@@ -800,11 +801,31 @@ impl VgmFile {
                 }
                 index
             };
-            let loop_index = claims.loop_index.map(put_back);
-            let loop_end = claims.loop_end.map(put_back);
+            // A boundary still where the delete left it goes back where the
+            // delete found it -- onto its own row, if that was deleted and it
+            // slid onto the next. One moved since is carried forward instead.
+            let (rows_before, rows_after) = rows;
+            let restore = |now: Option<usize>, left: Option<usize>, found: Option<usize>| {
+                if now == left {
+                    found
+                } else {
+                    now.map(put_back)
+                }
+            };
+            let loop_index = restore(claims.loop_index, rows_after.start, rows_before.start);
+            let loop_end = restore(claims.loop_end, rows_after.end, rows_before.end);
             self.move_header(&claims, loop_index, loop_end);
         }
         self.refresh_opl();
+    }
+
+    /// The rows the loop starts and (when it stops short) ends at.
+    #[must_use]
+    pub fn loop_rows(&self) -> LoopRows {
+        LoopRows {
+            start: self.loop_index(),
+            end: self.loop_end_index(),
+        }
     }
 
     /// Changes one row, or adds rows, and brings the header into step: the
@@ -1284,6 +1305,15 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Where a file's loop sits, as rows: see [`VgmFile::loop_rows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoopRows {
+    /// The loop point's row, if the file loops.
+    pub start: Option<usize>,
+    /// The deliberately short loop end's row, exclusive, if it stops short.
+    pub end: Option<usize>,
 }
 
 /// What a header claimed before an edit of the stream, beside the stream's
@@ -2169,6 +2199,25 @@ mod tests {
         undo.undo(&mut file);
         assert_eq!(file.len(), 5);
         assert_eq!(file.loop_index(), Some(2), "the loop is still on its row");
+        assert_eq!(file.header.loop_samples(), Some(20_000));
+    }
+
+    /// A loop point whose own row was deleted slid onto its successor; when
+    /// the header changed between the delete and its undo, the loop still
+    /// goes back onto the row put back, not the one after it.
+    #[test]
+    fn undoing_a_delete_of_the_loop_row_after_a_header_change_restores_it() {
+        use crate::undo::{DeleteCommands, UndoController};
+
+        let mut file = read("t.vgm", &trimmable()).unwrap();
+        let mut undo = UndoController::new();
+        undo.execute(Box::new(DeleteCommands::new([2])), &mut file); // the loop row
+        assert_eq!(file.loop_index(), Some(2), "slid onto the next row");
+        file.header.set_total_samples(12_345); // Fix Header, say
+
+        undo.undo(&mut file);
+        assert_eq!(file.len(), 5);
+        assert_eq!(file.loop_index(), Some(2), "back on the row put back");
         assert_eq!(file.header.loop_samples(), Some(20_000));
     }
 

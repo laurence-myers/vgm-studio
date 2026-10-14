@@ -235,6 +235,9 @@ pub struct DeleteCommands {
         crate::vgm::header::StreamFields,
         crate::vgm::header::StreamFields,
     )>,
+    /// The loop's rows before and after the delete, for the revert that
+    /// cannot restore the fields verbatim.
+    rows: (crate::vgm::file::LoopRows, crate::vgm::file::LoopRows),
 }
 
 impl DeleteCommands {
@@ -264,6 +267,7 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
     fn apply(&mut self, file: &mut VgmFile) {
         self.indices.retain(|&index| index < file.len());
         let before = file.header.stream_fields();
+        let rows_before = file.loop_rows();
 
         self.deleted = match file.stream() {
             Some(stream) => self
@@ -281,11 +285,12 @@ impl UndoableCommand<VgmFile> for DeleteCommands {
 
         file.delete_commands(&self.indices);
         self.fields = Some((before, file.header.stream_fields()));
+        self.rows = (rows_before, file.loop_rows());
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
-        if let Some((before, after)) = self.fields.take() {
-            file.undelete(&self.deleted, before, after);
+        if let Some(fields) = self.fields.take() {
+            file.undelete(&self.deleted, fields, self.rows);
         }
     }
 }
