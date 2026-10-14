@@ -1,0 +1,257 @@
+# Instruction editing: edit, add, and note cut-offs
+
+Status: **planned** (2026-10-14). Nothing built yet. Follows the OPL
+instruments work (`docs/opl-instruments-2026-10/`), merged to `main` at
+`865bcae`.
+
+## What it is for
+
+The instruction table can delete rows, crop, optimise and rewrite whole
+instruments, but it cannot change one row or add one. Three features close
+that gap:
+
+1. **Edit an instruction**: change one row's register, value or chip port.
+2. **Add an instruction**: insert a register write for a chip the file already
+   declares.
+3. **Insert note cut-offs**: at one point in the song, key off every voice
+   that is sounding there.
+
+Only OPL2 (YM3812) and OPL3 (YMF262) are covered at first. The design keeps the
+chip-specific parts behind one seam (decision 2) so the other VGM chips can be
+added later, one chip at a time, without touching the editor or the undo code.
+
+## Decisions
+
+1. **VGM documents only.** All three features work on `Editor::vgm`, and they
+   are disabled for a DRO and for an `Opaque` (unwalkable) body. A DRO cannot
+   take an added write cheaply: v2 spells registers through a codemap of at
+   most 128 entries, and v1 has its own escaping (GAP-H5). The instruments
+   rewrite turns a DRO into a VGM when it edits one. Doing that for a one-byte
+   edit would surprise the user. A disabled item's hover text says "Convert to
+   VGM first". *(Owner to confirm: see [Questions](#questions-for-the-owner).)*
+
+2. **One chip seam: `vgms_core::vgm::edit`.** A new module holds everything
+   chip-specific behind a small table keyed by `ChipKind`:
+   - `editable_targets(header) -> Vec<ChipTarget>`: the chips, instances and
+     ports the file declares *and* this module can encode. This list is
+     what makes the rule "only a chip already in the file" true. For now:
+     YM3812 (#1, and #2 when the header says dual) and YMF262 (ports 0 and 1;
+     #2 when dual).
+   - `encode_write(target, addr, data) -> Option<[u8; N]>`: the inverse of
+     `stream::decode` for those chips (`0x5A`/`0xAA`, `0x5E`/`0x5F`/`0xAE`/`0xAF`).
+     Its round-trip test is `decode(encode(x)) == x` for every target.
+   - `address_range(target)` and `value_range(target)`: the limits the dialog
+     checks input against (OPL: 8-bit register, 8-bit value).
+   - `cut_offs(target, state) -> Vec<(addr, data)>`: decision 6.
+
+   Adding a chip later means filling in its row and nothing else. A chip
+   whose row is empty is simply not offered.
+
+3. **Edits are byte splices, undone by deltas, never by copying the file.** One
+   new undo command, `SpliceCommands`, covers all three features. It is a list
+   of `(index, removed bytes, inserted bytes)` plus the header fields it moved
+   (loop offset, loop samples, total samples), captured on `apply` and restored
+   exactly on `revert`, as `DeleteCommands` already does. `ReplaceVgm` is
+   not used: it copies the whole file per edit (20 MiB for a dense rip), and
+   the existing comment on it rules that out for small edits.
+   - `VgmFile::splice(edits)` is the one entry point that changes the stream.
+     It slides the loop point and the deliberate short loop end, then calls
+     the existing `repatch_header` and `refresh_opl`.
+   - **Where the loop goes.** The loop point stays on the command it was on.
+     A row inserted *at* the loop index therefore goes before it, outside the
+     loop. `Insert` puts the new row above the selection; `Shift+Insert` puts
+     it below. Both are offered so a write can go in either side of the loop
+     point. The same rule applies to the short loop end.
+
+4. **Editing a row changes it in place.** For the OPL rows, register, value
+   and port are all fixed-length (3 bytes), so an edit swaps bytes and no
+   offset moves. It still goes through `splice` (a one-row remove and insert),
+   so there is only one code path. A row that is not a write to an editable
+   target cannot be edited: a wait, a data block, or a write to another chip.
+   - **Waits are not in the first cut.** Editing a wait changes the timeline,
+     the loop length and possibly the encoding width (`0x7n` to `0x61 nnnn`).
+     `splice` can do it, but the dialog, the waveform cache and the markers
+     need more care. It is listed as a follow-up and is chip-agnostic, so it
+     may be worth doing before more chips. *(Owner to confirm.)*
+
+5. **Adding a row adds a write, never a wait, at first.** The new row is a
+   register write to one of `editable_targets`. Inserted between two rows
+   that have no wait between them, it does not move time. It **is** heard a
+   little: the OPL cores pace their writes, so every write after it moves by
+   one write period (see the rewrite module's note and
+   `optimizer-write-pacing`). The dialog does not need to say so.
+
+6. **A cut-off is a key-off for every voice sounding at that row, and nothing
+   for voices that are silent.** The register state at the row comes from
+   `ChipState::fold(stream, row)` (state before the row). For each OPL target:
+   - Melodic channels: every `0xB0+ch` whose key-on bit (`0x20`) is set gets
+     the same value with that bit clear. F-number and block are kept, so the
+     release does not change pitch. On OPL3 that is 9 channels per port. A
+     4-op pair keys on through its first channel, and that channel is
+     covered by the same rule.
+   - Rhythm mode: if `0xBD` has the rhythm bit (`0x20`) set and any drum bit
+     (`0x1F`) set, one write of `0xBD` with the drum bits clear. The depth
+     bits and the rhythm bit are kept.
+   - Writes are emitted in channel order, port 0 before port 1, chip #1 before
+     chip #2. A row where nothing sounds produces no writes and no undo entry.
+     The status line reports it ("No voices sounding here").
+   - **What a key-off does not do.** It starts each voice's release. A long
+     release rings on, so it is a *note-off*, not silence. A hard cut is
+     decision 7.
+   - The state used is the state on the **first pass** through the row. A cut
+     inside the loop body runs on every pass. On a later pass it keys off
+     whatever is sounding then, which is what a key-off write does anyway.
+   - Prior art: `opl_patch::live::LiveVoices::release_all` already builds
+     these writes for the typing keyboard's own voices, and `slots` has the
+     constants (`KEY_ON`, `KEY_ON_BIT`, `RHYTHM_BIT`). The cut-off reads the
+     *song's* state instead of a voice table, so it shares the constants, not
+     the code.
+
+7. **A hard cut (fast release) is optional: stage 5.** "Cut" can mean instant
+   silence. The fix is to set each sounding operator's release rate to 15
+   (`0x80+slot`, low nibble) along with the key-off. The difficulty is putting
+   the release rate back:
+   - Before the **next key-on of that channel**, in playing order, re-write
+     every `0x80` register the cut changed, with the value the original stream
+     had **at that point**. Then the restore is a no-op on any pass where the
+     cut did not run before it, and a correction on any pass where it did.
+     This is the loop-point reasoning the rewrite module already uses.
+   - If the channel never keys on again, nothing is restored. If the stream
+     rewrites that `0x80` itself before the next key-on, nothing is restored
+     either.
+   - If the next key-on comes after the loop wraps, the restore goes before
+     the first key-on of that channel in the loop body.
+
+   It is a separate stage because it adds writes away from the chosen row.
+   *(Owner to confirm whether it is wanted.)*
+
+8. **Where the UI goes.**
+   - **Edit Instruction** (`Enter`, or double-click a row) opens a small modal.
+     It has a chip/port drop-down (the row's own, changeable among
+     `editable_targets`), a hex register field and a hex value field. Below
+     them is a live preview of the Description column the row would show,
+     taken from the same `chip_docs` text as the table, so the effect of a
+     value is visible before it is applied. OK applies one splice, and Cancel
+     changes nothing. Only a single selected row can be edited.
+   - **Insert Instruction** (`Insert` above the selection, `Shift+Insert`
+     below; with no selection, before the end-of-data marker) opens the same
+     modal with empty fields. The chip drop-down holds only the file's
+     editable targets.
+   - **Insert Note Cut-offs** (Edit menu, `Ctrl+K`): no dialog. It cuts at the
+     first selected row (or before the end-of-data marker with no selection)
+     and selects the rows it added.
+   - All three appear in the Edit menu, greyed out with a reason where they do
+     not apply. The bindings go into `menus::ALL_SHORTCUTS` and the Help
+     dialog's tables in the same commit (the Help guard test fails otherwise).
+   - UI text follows the owner's rule: one short sentence per line, and no
+     text that repeats what a label already says.
+
+9. **After an edit:** `bump_revision` (the audio snapshot, waveform and
+   instruments cache key on it). The markers and selection slide by a new
+   `after_insert` that mirrors `after_delete`. An in-place edit keeps the
+   selection on the edited row. An insert selects the inserted rows. The fold
+   map rebuilds on the length change, as it does now.
+
+## Steps (one commit each, gates per `project-workflow`)
+
+1. **`VgmFile::splice` + `SpliceCommands`** (core). It handles removals and
+   insertions in one pass, and slides the loop and short loop end by
+   decision 3's rule. Header repatch and `refresh_opl` stay in the existing
+   functions. No UI yet.
+2. **`vgm::edit` seam for YM3812/YMF262**: `editable_targets` and
+   `encode_write`, with the decode round trip. Single, dual and OPL3 headers.
+3. **Editor + UI: Edit Instruction.** `Editor::edit_row`, the modal, `Enter`,
+   double-click, the menu item and Help rows, plus a snapshot.
+4. **Editor + UI: Insert Instruction.** `Editor::insert_row(above|below)`,
+   `Insert` and `Shift+Insert`, the same modal in new-row mode,
+   `Markers/Selection::after_insert`.
+5. **Insert Note Cut-offs (key-off).** `edit::cut_offs` for OPL,
+   `Editor::insert_cut_offs`, the menu item and `Ctrl+K`.
+6. *(Optional, decision 7)* **Hard cut**: release rate plus the restore before
+   the next key-on.
+7. **Docs**: the outcome section of this plan, the Help text and
+   `DEVELOPMENT.md` if it lists editor features.
+
+A CLI subcommand (`vgmstudio cutoff FILE --at <ms|row>`) could reuse step 5
+with no new core code. It is left out unless asked for.
+
+## Tests
+
+- **Splice (core):**
+  - An in-place edit changes exactly three bytes.
+  - Insert then undo, and edit then undo, give the original file back byte
+    for byte (header included).
+  - Redo gives the edited file back exactly.
+  - A row inserted at the loop index lands outside the loop. Loop samples and
+    total samples are unchanged by a write.
+  - A short loop end survives an insert before it, inside the loop, and after
+    it.
+  - `is_opl` stays true after an OPL write is inserted into an OPL file.
+- **Seam:**
+  - `decode(encode_write(t, a, d)) == Write { t, a, d }` for every editable
+    target.
+  - A YM3812 #2 target is offered only when the header declares dual. Port 1
+    is offered only for YMF262.
+  - A file with an SN76489 and a YM3812 offers only the YM3812.
+- **Cut-offs:**
+  - Three sounding channels give exactly three `0xB0+ch` writes, with the
+    key bit clear and F-number/block kept.
+  - Rhythm mode with two drums down gives one `0xBD` write.
+  - OPL3 port-1 channels and dual-OPL2 chip #2 are covered.
+  - Nothing sounding gives no writes and no undo entry.
+  - Cross-check against the extractor: after a cut at row `r`, re-extraction
+    finds no note with `index < r` whose `end_index` is `None` or `> r`.
+    That is, every note sounding at `r` ends there.
+  - **Rendered:** after the cut and the patch's release time, the frames
+    after the cut are below a threshold, through `vgms_synth` on the
+    test-song fixture. The hard cut (step 6) uses a short threshold window.
+- **Hard cut:**
+  - A song whose loop body re-keys the channel after the cut point gets the
+    restore before that key-on. Rendering two passes of the loop matches the
+    original on the second pass up to the cut.
+  - Of the restore write and the stream's own `0x80` write, only one is
+    emitted.
+- **GUI (kittest):**
+  - Enter opens the dialog on the selected row, and OK changes the row's
+    cells.
+  - Insert and Shift+Insert put the row on the right side of a selected loop
+    start.
+  - Ctrl+K adds rows and selects them, and undo removes them.
+  - The items are disabled on a DRO, with their hover text.
+  - The Help guard passes, and new snapshots exist for the modal (edit and new
+    mode).
+- **Corpus (ignored test):**
+  - On a strided sample of OPL rips, a cut-off at the loop point and one at
+    the end: the file reloads, walks, keeps its loop length, and undo restores
+    it exactly.
+  - Never `assert_eq!` two streams (print both on failure, as
+    `instrument_corpus.rs` does).
+
+## Follow-ups (not in this plan)
+
+- **More chips.** Fill in `vgm::edit` rows chip by chip:
+  - YM3526 and Y8950 are the same shape as OPL2 and almost free.
+  - YM2413 has a key bit in `0x20+ch`. YM2612 keys off through `0x28`. SN76489
+    and AY8910 have no key, so a cut-off sets volume to silent.
+  - Chips with 16-bit addresses or data (`0xC0`-`0xC8`, `0xD6`) need
+    `encode_write` to grow beyond three bytes, and PCM chips need a "stop
+    channel" of their own.
+  - Each chip's cut-off needs its own rendered test.
+  - `vgms-synth/src/channel_gate.rs` already knows each chip's key or volume
+    field, for muting. Read it for the facts. Do not depend on it from core:
+    it filters playback, and it lives under that crate's clean-room rules.
+- **Edit waits** (decision 4).
+- **DRO documents** (decision 1): edit in place where the register is already
+  in the v2 codemap. Insertion needs codemap growth or a convert.
+- **Multi-row edit**: set one register's value on every selected row.
+- **Field-level editing in the modal**: knobs and switches per bit field,
+  driven by `chip_docs` field descriptions, instead of a hex value.
+
+## Questions for the owner
+
+1. DRO support: disable (planned) or convert to VGM on edit, as the
+   instruments rewrite does?
+2. Hard cut (step 6): wanted now, later, or not at all?
+3. Wait editing: in this round, or after more chips?
+4. Key choice: `Enter` / `Insert` / `Shift+Insert` / `Ctrl+K`. All four are
+   free today (checked in `menus.rs`).
