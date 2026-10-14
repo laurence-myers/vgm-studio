@@ -89,7 +89,8 @@ impl Editor {
     ///
     /// # Errors
     /// If no VGM is loaded, `index` is not an editable row, `value` is not the
-    /// same kind of row, or it cannot be spelled.
+    /// same kind of row, moves a write to a chip the file does not declare, or
+    /// cannot be spelled.
     pub fn edit_row(&mut self, index: usize, value: RowValue) -> Result<bool, String> {
         let file = self
             .vgm
@@ -103,8 +104,16 @@ impl Editor {
         if current == value {
             return Ok(false);
         }
-        if matches!(current, RowValue::Wait(_)) != matches!(value, RowValue::Wait(_)) {
-            return Err(crate::strings::APP_STATUS_ROW_NOT_EDITABLE.to_owned());
+        match (current, value) {
+            (RowValue::Wait(_), RowValue::Wait(_)) => {}
+            // A write keeps its own chip or moves to one the file declares:
+            // Insert's rule, which an edit must not be a way round.
+            (RowValue::Write { target: own, .. }, RowValue::Write { target, .. }) => {
+                if target != own && !edit::editable_targets(&file.header).contains(&target) {
+                    return Err(crate::strings::APP_STATUS_NO_WRITABLE_CHIP.to_owned());
+                }
+            }
+            _ => return Err(crate::strings::APP_STATUS_ROW_NOT_EDITABLE.to_owned()),
         }
         let bytes = value
             .encode()
@@ -610,6 +619,28 @@ mod tests {
         editor.selection.select_only(0);
         assert_eq!(editor.insert_cut_offs(), Ok(0));
         assert!(!editor.can_undo());
+    }
+
+    /// A write can be moved only to a chip the file declares (or kept on its
+    /// own): an edit is not a way round Insert's rule.
+    #[test]
+    fn an_edit_cannot_move_a_write_to_a_chip_the_file_lacks() {
+        let mut editor = loaded(&crate::test_song::instruments_vgm());
+        let opl2 = RowValue::Write {
+            target: ChipTarget {
+                kind: ChipKind::Ym3812,
+                instance: 0,
+                port: 0,
+            },
+            addr: 0x05,
+            data: 0x01,
+        };
+        assert!(editor.edit_row(0, opl2).is_err());
+        assert!(!editor.can_undo());
+        assert_eq!(
+            editor.vgm().unwrap().stream().unwrap().raw_command(0),
+            Some(&[0x5F, 0x05, 0x01][..])
+        );
     }
 
     /// An edit the file refuses is an error, not an empty step in the history
