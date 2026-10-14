@@ -369,12 +369,19 @@ impl UndoableCommand<VgmFile> for SpliceCommands {
 /// describing it as deltas would cost more than the file, while deleting a
 /// hundred rows really is a hundred small deltas and must not become a hundred
 /// copies of the song.
+///
+/// The metadata dialog's edits are not undoable, so a swap must not carry
+/// one away: when the file's header or tag has changed since this command
+/// last swapped it in, the file swapped in takes on its metadata first
+/// ([`VgmFile::carry_metadata_from`]).
 pub struct ReplaceVgm {
     description: &'static str,
     /// The file before the edit, captured on `apply`.
     before: Option<VgmFile>,
     /// The file after it, so redo does not have to recompute the edit.
     after: Option<VgmFile>,
+    /// The header and tag of the file as this command last swapped it in.
+    installed: Option<(crate::vgm::VgmHeader, Option<crate::Gd3Tag>)>,
 }
 
 impl ReplaceVgm {
@@ -386,7 +393,22 @@ impl ReplaceVgm {
             description,
             before: None,
             after: Some(edited),
+            installed: None,
         }
+    }
+
+    /// Swaps `incoming` in for `file`, carrying over any metadata change made
+    /// since the last swap, and returns what it replaced.
+    fn swap_in(&mut self, file: &mut VgmFile, mut incoming: VgmFile) -> VgmFile {
+        if self
+            .installed
+            .as_ref()
+            .is_some_and(|(header, tag)| *header != file.header || *tag != file.tag)
+        {
+            incoming.carry_metadata_from(file);
+        }
+        self.installed = Some((incoming.header.clone(), incoming.tag.clone()));
+        core::mem::replace(file, incoming)
     }
 }
 
@@ -407,14 +429,14 @@ impl UndoableCommand<VgmFile> for ReplaceVgm {
         let Some(after) = self.after.take() else {
             return;
         };
-        self.before = Some(core::mem::replace(file, after));
+        self.before = Some(self.swap_in(file, after));
     }
 
     fn revert(&mut self, file: &mut VgmFile) {
         let Some(before) = self.before.take() else {
             return;
         };
-        self.after = Some(core::mem::replace(file, before));
+        self.after = Some(self.swap_in(file, before));
     }
 }
 

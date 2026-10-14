@@ -738,6 +738,34 @@ impl VgmFile {
         found
     }
 
+    /// Takes on `other`'s metadata -- the tag, and the header fields the
+    /// metadata dialog sets: the version (rewriting as
+    /// [`retarget`](crate::vgm::version::retarget) does, which may grow the
+    /// header), the loop counts and the volume modifier. The stream and the
+    /// fields it derives (loop, length) stay this file's own.
+    ///
+    /// For an undo that swaps a whole file back: the metadata edits made
+    /// since are not undoable, so they must not go with it. A version this
+    /// file cannot be rewritten as is left as it was.
+    pub fn carry_metadata_from(&mut self, other: &Self) {
+        self.tag.clone_from(&other.tag);
+        let to = other.header.version();
+        if to != self.header.version() {
+            match crate::vgm::version::retarget(self, to) {
+                Ok(retargeted) => {
+                    self.header = retargeted.header;
+                    self.body = retargeted.body;
+                }
+                Err(error) => log::warn!("an undo kept the version: {error}"),
+            }
+        }
+        self.header
+            .set_loop_counts(other.header.loop_base(), other.header.loop_modifier());
+        self.header
+            .set_volume_modifier(other.header.volume_modifier());
+        self.refresh_opl();
+    }
+
     /// Undoes a [`Self::delete_commands`]: puts `entries` back where they
     /// were, and the header with them. `before` and `after` are the header's
     /// [`stream_fields`](VgmHeader::stream_fields) on either side of the
@@ -2142,6 +2170,45 @@ mod tests {
         assert_eq!(file.len(), 5);
         assert_eq!(file.loop_index(), Some(2), "the loop is still on its row");
         assert_eq!(file.header.loop_samples(), Some(20_000));
+    }
+
+    /// Undoing (and redoing) an edit that swaps the whole file -- Optimize,
+    /// Crop, Edit Instruments -- takes back the edit, not the metadata changes
+    /// made since: a version upgrade, a volume modifier, the tag.
+    #[test]
+    fn undoing_a_whole_file_edit_keeps_later_metadata() {
+        use crate::undo::{ReplaceVgm, UndoController};
+
+        let mut file = read("t.vgm", &trimmable_short_header()).unwrap();
+        let mut edited = file.clone();
+        edited.delete_commands(&[0]);
+        let mut undo = UndoController::new();
+        undo.execute(Box::new(ReplaceVgm::new("Optimize VGM", edited)), &mut file);
+
+        file = crate::vgm::version::retarget(&file, 0x161).unwrap();
+        assert!(file.header.set_volume_modifier(0x10));
+        file.tag = Some(Gd3Tag {
+            track_name_en: "Kept".to_owned(),
+            ..Gd3Tag::default()
+        });
+        let kept = |file: &VgmFile| {
+            (
+                file.header.version(),
+                file.header.volume_modifier(),
+                file.tag.as_ref().map(|tag| tag.track_name_en.clone()),
+            )
+        };
+        let expected = (0x161, 0x10, Some("Kept".to_owned()));
+
+        undo.undo(&mut file);
+        assert_eq!(file.len(), 5, "the edit is undone");
+        assert_eq!(kept(&file), expected);
+        assert_eq!(file.loop_index(), Some(2));
+
+        undo.redo(&mut file);
+        assert_eq!(file.len(), 4, "and redone");
+        assert_eq!(kept(&file), expected);
+        assert_eq!(file.loop_index(), Some(1));
     }
 
     #[test]
