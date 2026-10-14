@@ -165,11 +165,11 @@ const SECTIONS: &[Section] = &[
             ),
             (
                 Keys::Bound(&[menus::INSERT_ABOVE]),
-                "Insert an OPL2/OPL3 write above the selection (VGM only)",
+                "Insert an OPL2/OPL3 write above the selection, or at the end with nothing selected (VGM only)",
             ),
             (
                 Keys::Bound(&[menus::INSERT_BELOW]),
-                "Insert one below the selection",
+                "Insert one below the selection, or at the end",
             ),
             (
                 Keys::Bound(&[menus::CUT_OFFS]),
