@@ -221,6 +221,11 @@ pub struct Editor {
     /// hold commands over different targets, and only one document is ever
     /// loaded, so they can never both be live.
     vgm_undo: UndoController<VgmFile>,
+    /// The loop markers before and after each command in `vgm_undo`, by the
+    /// same index, so undo and redo can put them back: the markers live
+    /// here, not in the file the commands act on. `None` for a step recorded
+    /// before the history was last reset. See [`Self::record_vgm_markers`].
+    vgm_markers: Vec<Option<(RangeMarkers, RangeMarkers)>>,
     pub selection: Selection,
     /// The marked-out loop region, tracked through edits alongside the
     /// selection. A view onto the song until [`Editor::apply_loop_to_metadata`]
@@ -392,12 +397,14 @@ impl Editor {
         let (edited, report) =
             rewrite::apply_with_macros(file, set, edits, macro_edits).map_err(|e| e.to_string())?;
         if report.rewritten > 0 || report.injected > 0 {
+            let before = self.markers;
             self.vgm_undo
                 .execute(Box::new(ReplaceVgm::new("Edit Instruments", edited)), file);
             // Added writes shift the rows after them, so a selection no longer
             // means what it did; the loop is remapped inside the file itself.
             self.selection.clear();
             self.reset_markers();
+            self.record_vgm_markers(before);
             self.bump_revision();
         }
         Ok(InstrumentEditOutcome {
@@ -591,6 +598,7 @@ impl Editor {
         };
         self.vgm = None;
         self.vgm_undo.reset();
+        self.vgm_markers.clear();
 
         let mut report = LoadReport::default();
         if song.file_type == SongFileType::Dro {
@@ -627,6 +635,7 @@ impl Editor {
         self.vgm = Some(file);
         self.refresh_vgm_views();
         self.vgm_undo.reset();
+        self.vgm_markers.clear();
         self.path = path;
         self.selection.clear();
         self.analysis.invalidate();
@@ -643,6 +652,7 @@ impl Editor {
         self.dro = None;
         self.vgm = None;
         self.vgm_undo.reset();
+        self.vgm_markers.clear();
         self.path = None;
         self.markers = RangeMarkers::default();
         self.undo.reset();
@@ -792,10 +802,12 @@ impl Editor {
         let saved = before_bytes.saturating_sub(edited.body.raw().len());
         let removed = before_commands.saturating_sub(edited.len());
 
+        let before = self.markers;
         self.vgm_undo
             .execute(Box::new(ReplaceVgm::new("Optimize VGM", edited)), file);
         self.selection.clear();
         self.reset_markers();
+        self.record_vgm_markers(before);
         self.bump_revision();
         OptimizeVgmOutcome::Optimized { removed, saved }
     }
@@ -817,12 +829,14 @@ impl Editor {
             .first()
             .expect("the selection was just checked non-empty");
         let deleted: Vec<usize> = self.selection.iter().collect();
+        let before = self.markers;
         self.vgm_undo
             .execute(Box::new(DeleteCommands::new(deleted.clone())), file);
         let len = file.len();
         // The same rule the file's own loop point moved by, so a marked region
         // and the metadata it may have been applied to cannot drift apart.
         self.markers.after_delete(&deleted, len);
+        self.record_vgm_markers(before);
         self.selection.after_delete(first_deleted, len);
         self.bump_revision();
         true
@@ -928,9 +942,11 @@ impl Editor {
             _ => edited.delete_region(start, end),
         }?;
         let stats = (edited.len(), report.restored);
+        let before = self.markers;
         self.vgm_undo
             .execute(Box::new(ReplaceVgm::new(description, edited)), file);
         self.reset_markers();
+        self.record_vgm_markers(before);
         self.selection.clear();
         self.bump_revision();
         Some(stats)
@@ -973,7 +989,11 @@ impl Editor {
     pub fn undo(&mut self) -> Option<String> {
         if let Some(file) = self.vgm.as_mut() {
             let description = self.vgm_undo.undo(file)?.to_owned();
-            self.selection.truncate_to(file.len());
+            let len = file.len();
+            self.selection.truncate_to(len);
+            // The step just undone is the one the stack now stands at.
+            let step = self.vgm_markers.get(self.vgm_undo.applied()).copied();
+            self.restore_markers(step.flatten().map(|(before, after)| (after, before)), len);
             self.bump_revision();
             return Some(description);
         }
@@ -986,11 +1006,37 @@ impl Editor {
         Some(description)
     }
 
+    /// Records the loop markers around the VGM command just executed:
+    /// `before` as they were, and the current ones as the edit left them.
+    /// Call once per `vgm_undo.execute`, after the markers have been moved.
+    fn record_vgm_markers(&mut self, before: RangeMarkers) {
+        let step = self.vgm_undo.applied().saturating_sub(1);
+        // A redo tail the execute discarded goes; a history reset since the
+        // last record leaves steps with nothing known about them.
+        self.vgm_markers.truncate(step);
+        self.vgm_markers.resize(step, None);
+        self.vgm_markers.push(Some((before, self.markers)));
+    }
+
+    /// After an undo or redo: `step` is the markers the edit (or its undo)
+    /// left, and the ones to go back to. They go back when nobody has moved
+    /// them since; otherwise they are only kept inside the song's `len` rows.
+    fn restore_markers(&mut self, step: Option<(RangeMarkers, RangeMarkers)>, len: usize) {
+        match step {
+            Some((left, back)) if self.markers == left => self.markers = back,
+            _ => self.markers.clamp_to(len),
+        }
+    }
+
     /// Re-applies the last undone edit.
     pub fn redo(&mut self) -> Option<String> {
         if let Some(file) = self.vgm.as_mut() {
             let description = self.vgm_undo.redo(file)?.to_owned();
-            self.selection.truncate_to(file.len());
+            let len = file.len();
+            self.selection.truncate_to(len);
+            let step = self.vgm_undo.applied().checked_sub(1);
+            let step = step.and_then(|step| self.vgm_markers.get(step).copied());
+            self.restore_markers(step.flatten(), len);
             self.bump_revision();
             return Some(description);
         }

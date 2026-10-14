@@ -240,6 +240,29 @@ fn alt_insert_adds_one_below_it() {
     assert_eq!(harness.state().editor.selection.first(), Some(4));
 }
 
+/// Undo re-arms the loop with the markers it put back: a region running to
+/// the end must not be left armed past it.
+#[test]
+fn undoing_an_insert_re_arms_the_loop_inside_the_song() {
+    let (mut harness, handles) = harness_with_vgm(&instruments_vgm());
+    let len = harness.state().editor.len();
+    act(&mut harness, Action::Loop(LoopAction::TogglePlayback));
+    harness.state_mut().editor.selection.clear();
+    harness.key_press(Key::Insert);
+    harness.run();
+    fill_in(&mut harness, "B0", "0");
+    let armed = |handles: &Handles| handles.audio.borrow().loops.last().copied().flatten();
+    assert_eq!(armed(&handles).map(|config| config.end), Some(len + 1));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    assert_eq!(armed(&handles).map(|config| config.end), Some(len));
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    harness.run();
+    assert_eq!(armed(&handles).map(|config| config.end), Some(len + 1));
+}
+
 #[test]
 fn with_nothing_selected_a_row_goes_at_the_end() {
     let (mut harness, _handles) = harness_with_vgm(&instruments_vgm());

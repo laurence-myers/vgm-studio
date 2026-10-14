@@ -116,6 +116,8 @@ impl Editor {
             )),
             file,
         );
+        // No row moved, but the history steps must line up.
+        self.record_vgm_markers(self.markers);
         self.selection.select_only(index);
         self.bump_revision();
         Ok(true)
@@ -173,7 +175,9 @@ impl Editor {
             )),
             file,
         );
+        let before = self.markers;
         self.markers.after_insert(at, 1, side);
+        self.record_vgm_markers(before);
         self.selection.select_only(at);
         self.bump_revision();
         Ok(())
@@ -207,7 +211,9 @@ impl Editor {
             )),
             file,
         );
+        let before = self.markers;
         self.markers.after_insert(at, count, side);
+        self.record_vgm_markers(before);
         self.selection.select_range(at, at + count - 1);
         self.bump_revision();
         Ok(count)
@@ -434,6 +440,67 @@ mod tests {
         };
         assert!(editor.insert_row(0, InsertSide::Above, opl2).is_err());
         assert!(!editor.can_undo());
+    }
+
+    fn opl2_write(addr: u16) -> RowValue {
+        RowValue::Write {
+            target: ChipTarget {
+                kind: ChipKind::Ym3812,
+                instance: 0,
+                port: 0,
+            },
+            addr,
+            data: 0,
+        }
+    }
+
+    fn marked(editor: &Editor) -> (usize, usize) {
+        (editor.markers.start(), editor.markers.end())
+    }
+
+    /// Undo puts the markers back where the edit found them, and redo where
+    /// it left them -- a region running to the end must not be left past it.
+    #[test]
+    fn undo_and_redo_move_the_loop_markers_back() {
+        let mut file = crate::test_song::looping_vgm();
+        file.set_loop_rows(Some(3), None);
+        let mut editor = loaded(&file);
+        let len = editor.len();
+        assert_eq!(marked(&editor), (3, len));
+
+        // At the end, with nothing selected: the region grows to take it.
+        editor
+            .insert_row(len, InsertSide::Below, opl2_write(0xBD))
+            .unwrap();
+        assert_eq!(marked(&editor), (3, len + 1));
+        editor.undo();
+        assert_eq!(marked(&editor), (3, len), "not past the end of the song");
+        editor.redo();
+        assert_eq!(marked(&editor), (3, len + 1));
+        editor.undo();
+
+        // Before the region: it slides down, and back up.
+        editor
+            .insert_row(0, InsertSide::Above, opl2_write(0xBD))
+            .unwrap();
+        assert_eq!(marked(&editor), (4, len + 1));
+        editor.undo();
+        assert_eq!(marked(&editor), (3, len));
+    }
+
+    /// Markers the user moved after the edit are theirs: undo only keeps them
+    /// inside the song.
+    #[test]
+    fn undo_keeps_markers_moved_since() {
+        let mut editor = loaded(&crate::test_song::looping_vgm());
+        let len = editor.len();
+        editor
+            .insert_row(len, InsertSide::Below, opl2_write(0xBD))
+            .unwrap();
+        editor.markers.set_start(2, len + 1);
+        editor.markers.set_end(len + 1, len + 1);
+        editor.undo();
+        assert_eq!(marked(&editor), (2, len));
     }
 
     /// The loop markers move with the rows, by the file's own rule.

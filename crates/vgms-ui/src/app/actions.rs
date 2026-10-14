@@ -314,6 +314,7 @@ impl VgmStudioApp {
                 Some(description) => {
                     self.status = crate::strings::app_status_redone(&description);
                     self.after_edit();
+                    self.push_loop_config();
                 }
                 None => self.status = crate::strings::APP_STATUS_NOTHING_TO_REDO.to_owned(),
             }
@@ -372,6 +373,9 @@ impl VgmStudioApp {
                 Some(description) => {
                     self.status = crate::strings::app_status_undone(&description);
                     self.after_edit();
+                    // The markers went back with the rows, and the times
+                    // they stand for may have moved.
+                    self.push_loop_config();
                 }
                 None => self.status = crate::strings::APP_STATUS_NOTHING_TO_UNDO.to_owned(),
             }
