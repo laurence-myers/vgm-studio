@@ -23,6 +23,8 @@ use crate::selection::Selection;
 pub(crate) mod fold;
 use fold::{FoldKind, FoldMap};
 pub(crate) use fold::{FoldSummary, VisibleRow};
+mod rows;
+pub use rows::RowValue;
 
 /// What the undo stack calls a crop. The two region edits share one entry
 /// point, and this is how it tells them apart.

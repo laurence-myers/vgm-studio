@@ -39,11 +39,15 @@ impl VgmStudioApp {
             EditAction::ConvertToDro1 => self.on_convert_to_dro1(),
             EditAction::ConvertToVgm => self.on_convert_to_vgm(),
             EditAction::DeleteSelection => self.on_delete_selection(),
+            EditAction::EditInstructionSubmitted { index, value } => {
+                self.on_edit_instruction(index, value);
+            }
             EditAction::FindRegister { query, backwards } => {
                 self.find_register(&query, backwards);
             }
             EditAction::GotoSubmitted(text) => self.goto_submitted(&text),
             EditAction::OpenDroInfo => self.on_open_dro_info(),
+            EditAction::OpenEditInstruction => self.on_open_edit_instruction(),
             EditAction::OpenEditTag => self.on_open_edit_tag(),
             EditAction::OpenFindRegister => self.on_open_find_register(),
             EditAction::OpenGoto => {
@@ -122,6 +126,35 @@ impl VgmStudioApp {
         if self.editor.delete_selection() {
             self.scroll_to = self.editor.selection.first().map(table::ScrollTo::centered);
             self.after_edit();
+        }
+    }
+
+    fn on_open_edit_instruction(&mut self) {
+        if !self.require_document() {
+            return;
+        }
+        match self.editor.editable_row() {
+            Ok((index, value)) => {
+                self.dialogs.instruction = Some(InstructionDialog::edit(
+                    index,
+                    value,
+                    self.editor.row_targets(),
+                ));
+            }
+            Err(why) => self.status = why.to_owned(),
+        }
+    }
+
+    fn on_edit_instruction(&mut self, index: usize, value: crate::editor::RowValue) {
+        match self.editor.edit_row(index, value) {
+            Ok(true) => {
+                self.status = crate::strings::APP_STATUS_ROW_EDITED.to_owned();
+                self.after_edit();
+                // A wait edited inside the loop moves where it ends in time.
+                self.push_loop_config();
+            }
+            Ok(false) => self.status = crate::strings::APP_STATUS_ROW_UNCHANGED.to_owned(),
+            Err(message) => self.status = message,
         }
     }
 

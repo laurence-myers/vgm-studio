@@ -16,6 +16,7 @@ pub mod find_reg;
 pub mod gd3_tag;
 pub mod goto;
 pub mod help;
+pub mod instruction;
 pub mod instruments;
 pub mod licenses;
 pub mod render_wav;
@@ -36,6 +37,7 @@ pub use find_reg::FindRegDialog;
 pub use gd3_tag::Gd3TagDialog;
 pub use goto::GotoDialog;
 pub use help::HelpDialog;
+pub use instruction::InstructionDialog;
 pub use instruments::InstrumentsDialog;
 pub use licenses::LicensesDialog;
 pub use render_wav::RenderWavDialog;
@@ -384,6 +386,8 @@ pub struct Dialogs {
     pub dro_info: Option<DroInfoDialog>,
     pub gd3_tag: Option<Gd3TagDialog>,
     pub vgm_metadata: Option<VgmMetadataDialog>,
+    /// Edit > Edit Instruction: one row's register and value, or its wait.
+    pub instruction: Option<InstructionDialog>,
     /// Edit > Instruments: the patches an OPL song plays.
     pub instruments: Option<InstrumentsDialog>,
     pub settings: Option<SettingsDialog>,
@@ -424,6 +428,7 @@ impl Dialogs {
             || self.dro_info.is_some()
             || self.gd3_tag.is_some()
             || self.vgm_metadata.is_some()
+            || self.instruction.is_some()
             || self.instruments.is_some()
             || self.settings.is_some()
             || self.track_edit.is_some()
@@ -458,6 +463,7 @@ impl Dialogs {
         retain(&mut self.dro_info, |d| d.show(ctx, palette, actions));
         retain(&mut self.gd3_tag, |d| d.show(ctx, palette, actions));
         retain(&mut self.vgm_metadata, |d| d.show(ctx, palette, actions));
+        retain(&mut self.instruction, |d| d.show(ctx, palette, actions));
         retain(&mut self.instruments, |d| d.show(ctx, palette, actions));
         retain(&mut self.settings, |d| d.show(ctx, palette, actions));
         retain(&mut self.track_edit, |d| d.show(ctx, palette, actions));

@@ -372,7 +372,12 @@ impl VgmStudioApp {
                         // bright face colour; scope it to the data-well tone so it
                         // does not flash teal under the yellow text.
                         ui.visuals_mut().widgets.hovered.bg_fill = p.data_hover;
-                        table::show(ui, &mut self.editor, self.scroll_to.take(), p);
+                        let double_clicked =
+                            table::show(ui, &mut self.editor, self.scroll_to.take(), p);
+                        if double_clicked.is_some() {
+                            // The first click of the two selected the row.
+                            actions.push(Action::Edit(EditAction::OpenEditInstruction));
+                        }
                     } else {
                         ui.visuals_mut().override_text_color = Some(p.data_label);
                         ui.centered_and_justified(|ui| {
@@ -1241,6 +1246,9 @@ impl VgmStudioApp {
                 || input.key_pressed(menus::DELETE_SELECTION_ALT.logical_key)
             {
                 actions.push(Action::Edit(EditAction::DeleteSelection));
+            }
+            if input.key_pressed(menus::EDIT_INSTRUCTION.logical_key) {
+                actions.push(Action::Edit(EditAction::OpenEditInstruction));
             }
             if input.key_pressed(menus::PLAY_STOP.logical_key) {
                 actions.push(Action::Playback(PlaybackAction::TogglePlayback));

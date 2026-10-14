@@ -74,6 +74,13 @@ impl Selection {
         self.focus = Some(row);
     }
 
+    /// Selects rows `first..=last`, anchored at `first`.
+    pub fn select_range(&mut self, first: usize, last: usize) {
+        self.selected = range_set(first, last);
+        self.anchor = Some(first);
+        self.focus = Some(last);
+    }
+
     /// Applies a mouse click on `row`.
     pub fn click(&mut self, row: usize, modifiers: ClickModifiers) {
         if modifiers.extend {

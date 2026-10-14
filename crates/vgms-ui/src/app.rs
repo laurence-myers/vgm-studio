@@ -22,9 +22,9 @@ use crate::action::{
 use crate::alert::{self, Alert};
 use crate::dialogs::{
     AboutDialog, BulkTagDialog, Dialogs, DroInfoDialog, FindLoopDialog, FindRegDialog,
-    Gd3TagDialog, GotoDialog, HelpDialog, InstrumentsDialog, LicensesDialog, RenderWavDialog,
-    ScreenshotRenameDialog, SettingsDialog, SplitDialog, SplitSongsDialog, TrackEditDialog,
-    UnwalkableVgmDialog, VgmMetadataDialog,
+    Gd3TagDialog, GotoDialog, HelpDialog, InstructionDialog, InstrumentsDialog, LicensesDialog,
+    RenderWavDialog, ScreenshotRenameDialog, SettingsDialog, SplitDialog, SplitSongsDialog,
+    TrackEditDialog, UnwalkableVgmDialog, VgmMetadataDialog,
 };
 use crate::editor::{Editor, LoadFailure, LoadReport, OptimizeVgmOutcome};
 use crate::markers::RangeMarkers;

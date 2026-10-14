@@ -160,6 +160,10 @@ const SECTIONS: &[Section] = &[
                 "Delete the selected instructions",
             ),
             (
+                Keys::Bound(&[menus::EDIT_INSTRUCTION]),
+                "Edit the selected row: a wait, or an OPL2/OPL3 write (VGM only)",
+            ),
+            (
                 Keys::Bound(&[menus::SET_LOOP_START]),
                 "Set the loop start at the selected row",
             ),
@@ -194,6 +198,7 @@ const SECTIONS: &[Section] = &[
                 Keys::Text("Shift+click a row"),
                 "Extend the selection to it",
             ),
+            (Keys::Text("Double-click a row"), "Edit it"),
         ],
     },
     Section {

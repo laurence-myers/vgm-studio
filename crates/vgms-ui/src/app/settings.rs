@@ -97,6 +97,7 @@ impl VgmStudioApp {
         self.dialogs.dro_info = None;
         self.dialogs.gd3_tag = None;
         self.dialogs.vgm_metadata = None;
+        self.dialogs.instruction = None;
         self.dialogs.instruments = None;
         self.dialogs.render_wav = None;
         self.dialogs.split = None;

@@ -89,12 +89,19 @@ pub enum EditAction {
     ConvertToDro1,
     ConvertToVgm,
     DeleteSelection,
+    /// Set row `index` to `value` (the Edit Instruction dialog's OK).
+    EditInstructionSubmitted {
+        index: usize,
+        value: crate::editor::RowValue,
+    },
     FindRegister {
         query: FindQuery,
         backwards: bool,
     },
     GotoSubmitted(String),
     OpenDroInfo,
+    /// Open Edit Instruction on the selected row.
+    OpenEditInstruction,
     OpenEditTag,
     OpenFindRegister,
     OpenGoto,

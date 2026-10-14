@@ -91,6 +91,13 @@ pub(crate) const APP_STATUS_CONVERTED_DRO1: &str = "Successfully converted to DR
 pub(crate) const APP_STATUS_HEADER_AGREES: &str = "The header already agrees with the stream.";
 pub(crate) const APP_STATUS_HEADER_FIXED_ONE: &str = "Corrected 1 header field. Remember to save.";
 pub(crate) const APP_STATUS_ONLY_VGM_OPTIMIZE: &str = "Only VGMs can be optimized";
+pub(crate) const APP_STATUS_ROWS_VGM_ONLY: &str = "Instructions can be edited in a VGM only.";
+pub(crate) const APP_STATUS_EDIT_ONE_ROW: &str = "Select one row to edit.";
+pub(crate) const APP_STATUS_ROW_NOT_EDITABLE: &str =
+    "Only waits and OPL2/OPL3 writes can be edited.";
+pub(crate) const APP_STATUS_ROW_VALUE_OUT_OF_RANGE: &str = "That value does not fit the row.";
+pub(crate) const APP_STATUS_ROW_UNCHANGED: &str = "The row already holds that.";
+pub(crate) const APP_STATUS_ROW_EDITED: &str = "Instruction edited. Remember to save.";
 pub(crate) const APP_STATUS_NOTHING_TO_OPTIMIZE: &str = "Nothing to optimize";
 pub(crate) const APP_STATUS_LOOP_RESET: &str = "Loop markers reset to the whole song.";
 pub(crate) const APP_STATUS_LOOP_SEARCH_CANCELLED: &str = "Loop search cancelled.";
@@ -1068,6 +1075,16 @@ pub(crate) const UNWALKABLE_VGM_OPEN_PACK_HINT: &str = "Pack mode can edit this 
 // ============================================================================
 
 pub(crate) const GOTO_INPUT_LABEL: &str = "Go to instruction (hex):";
+
+// ============================================================================
+// dialogs/instruction.rs
+// ============================================================================
+
+pub(crate) const INSTRUCTION_CHIP_UNWRITABLE: &str = "This chip cannot be written yet.";
+pub(crate) const INSTRUCTION_BAD_REGISTER: &str = "The register is not a hex number in range.";
+pub(crate) const INSTRUCTION_BAD_VALUE: &str = "The value is not a hex number in range.";
+pub(crate) const INSTRUCTION_BAD_WAIT: &str = "A wait is 0 to 65535 samples.";
+pub(crate) const INSTRUCTION_UNDOCUMENTED: &str = "An undocumented register.";
 
 // ============================================================================
 // dialogs/help.rs
