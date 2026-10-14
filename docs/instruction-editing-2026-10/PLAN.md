@@ -307,3 +307,37 @@ commit each, plus one the owner asked for mid-build. What changed on the way:
 - **Not verified by hand.** Nobody has used the dialog in the running app or
   listened to a cut-off; what is measured is the kittest GUI tests, the
   snapshots, and the two render/corpus tests above.
+
+### Review round (adversarial review, owner said "verify and fix all")
+
+14 findings, each reproduced by a failing test before its fix where it was
+real, one commit each (`d93edc9..7293d62`):
+
+- **Undo restored the whole header** (decision 3 said "header fields it
+  moved"; the code snapshotted all of it), so undoing an edit took back a
+  later, not-undoable metadata change. Now `VgmHeader::stream_fields`: the
+  loop offset, loop length and total, stored values verbatim.
+- **Undo/redo left the loop markers slid**; a region running to the end
+  could end past the song after undoing an insert, and the loop never
+  wrapped. The editor keeps the markers before and after each VGM history
+  step (`vgm_markers`) and puts them back unless they were moved since; this
+  fixes undoing a delete or crop too. The app re-arms the loop after undo.
+- **A refused splice still became an undo step**, reported as done.
+  `VgmFile::check_splice` is asked first now.
+- **Edit could move a write to a chip the file lacks**; now only to its own
+  chip or a declared one.
+- **A splice re-derived the header's lengths from the stream**, so the
+  corpus's two rips with a loop length a sample short had it "corrected" by
+  inserting writes. A splice now moves the declared lengths by its own time
+  and nothing else (Fix Header corrects headers). The corpus test is clean:
+  800 rips, 700 cuts, 0 failures.
+- A dual OPL2's second chip is channels 10-18 in the description, as in the
+  mixer; a Ctrl+double-click no longer deselects the row it means to edit; an
+  insert past the end says the row is gone; one shared hex-field reader; a
+  dead accessor gone; the menu no longer builds a list per frame.
+- **Not changed, with reasons:** a wait edited to 0 can leave a zero-length
+  loop -- VGMPlay ignores one ("Ignored Zero-Sample-Loop!", in the binary)
+  and our engine refuses to loop a region that renders nothing, and the
+  delete path already does the same on purpose. An unwalkable VGM never
+  loads as a document (`LoadFailure::Unwalkable`), so its status case cannot
+  arise. chip_docs has no field-value decoding to reuse.
