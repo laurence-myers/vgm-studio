@@ -13,6 +13,8 @@
 //! of corrupting a chip.
 
 #![allow(non_camel_case_types)]
+// The locking wrappers keep the C names, so call sites read like the C API.
+#![allow(non_snake_case)]
 // A transcribed C header is declared *complete*, not as-needed: `DEV_DEF`'s
 // every field must be declared or the fields we do call sit at the wrong
 // offsets, so `set_option_bits` and `link_device` exist to be correct, not to
@@ -21,6 +23,7 @@
 #![allow(dead_code)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// libvgm's per-sample type: `DEV_SMPL` in `snddef.h`.
 pub(crate) type DevSmpl = i32;
@@ -359,22 +362,15 @@ impl DevInfo {
 // --- The C entry points (`SoundEmu.h`) ------------------------------------
 
 unsafe extern "C" {
-    /// Starts `device_id` with `cfg`, filling `ret_dev_inf`. Returns an
-    /// `EERR_` code; [`EERR_OK`] is success.
-    pub(crate) fn SndEmu_Start(
-        device_id: u8,
-        cfg: *const DevGenCfg,
-        ret_dev_inf: *mut DevInfo,
-    ) -> u8;
+    #[link_name = "SndEmu_Start"]
+    fn SndEmu_Start_unlocked(device_id: u8, cfg: *const DevGenCfg, ret_dev_inf: *mut DevInfo)
+    -> u8;
 
-    /// Stops a device started by [`SndEmu_Start`]. Always returns 0.
-    pub(crate) fn SndEmu_Stop(dev_inf: *mut DevInfo) -> u8;
+    #[link_name = "SndEmu_Stop"]
+    fn SndEmu_Stop_unlocked(dev_inf: *mut DevInfo) -> u8;
 
-    /// Frees the linkable-device information `SndEmu_Start` allocated.
-    ///
-    /// The caller owns it, so this leaks if it is not called -- which is why
-    /// the wrapper's `Drop` does both this and [`SndEmu_Stop`].
-    pub(crate) fn SndEmu_FreeDevLinkData(dev_inf: *mut DevInfo);
+    #[link_name = "SndEmu_FreeDevLinkData"]
+    fn SndEmu_FreeDevLinkData_unlocked(dev_inf: *mut DevInfo);
 
     /// Fetches one of a core's read/write functions by
     /// (`func_type`, `rw_type`, `user`). Returns an `EERR_` code.
@@ -393,6 +389,61 @@ unsafe extern "C" {
         opts: u8,
         dev_cfg: *const DevGenCfg,
     ) -> *const c_char;
+}
+
+/// Serialises device start and stop. Several cores build file-scope tables or
+/// count users in `Start` and `Stop` (for example `fmopn.c`, `fmopl.c` and
+/// `ymf262.c`) with no lock. Two threads in these functions at once can read a
+/// half-built table or corrupt a counter. Render and register writes only use
+/// per-device state, so they need no lock.
+static DEVICE_LIFECYCLE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lifecycle_guard() -> MutexGuard<'static, ()> {
+    // The guarded data is `()`, so a poisoned lock holds no broken state.
+    DEVICE_LIFECYCLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts `device_id` with `cfg`, filling `ret_dev_inf`. Returns an `EERR_`
+/// code; [`EERR_OK`] is success. Holds the device lifecycle lock.
+///
+/// # Safety
+/// `cfg` must point to a config of the shape `device_id` reads. `ret_dev_inf`
+/// must be valid for writes.
+pub(crate) unsafe fn SndEmu_Start(
+    device_id: u8,
+    cfg: *const DevGenCfg,
+    ret_dev_inf: *mut DevInfo,
+) -> u8 {
+    let _guard = lifecycle_guard();
+    // SAFETY: the caller upholds the contract above.
+    unsafe { SndEmu_Start_unlocked(device_id, cfg, ret_dev_inf) }
+}
+
+/// Stops a device started by [`SndEmu_Start`]. Always returns 0. Holds the
+/// device lifecycle lock.
+///
+/// # Safety
+/// `dev_inf` must come from a successful [`SndEmu_Start`] and be stopped once.
+pub(crate) unsafe fn SndEmu_Stop(dev_inf: *mut DevInfo) -> u8 {
+    let _guard = lifecycle_guard();
+    // SAFETY: the caller upholds the contract above.
+    unsafe { SndEmu_Stop_unlocked(dev_inf) }
+}
+
+/// Frees the linkable-device information `SndEmu_Start` allocated.
+///
+/// The caller owns it, so this leaks if it is not called -- which is why the
+/// wrapper's `Drop` does both this and [`SndEmu_Stop`]. Holds the device
+/// lifecycle lock.
+///
+/// # Safety
+/// `dev_inf` must come from a successful [`SndEmu_Start`].
+pub(crate) unsafe fn SndEmu_FreeDevLinkData(dev_inf: *mut DevInfo) {
+    let _guard = lifecycle_guard();
+    // SAFETY: the caller upholds the contract above.
+    unsafe { SndEmu_FreeDevLinkData_unlocked(dev_inf) }
 }
 
 /// Fetches a register/memory writer from `dev_def`, or `None` when the core

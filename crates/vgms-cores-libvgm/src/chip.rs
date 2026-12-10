@@ -323,10 +323,11 @@ impl std::fmt::Debug for LibVgmChip {
 }
 
 // SAFETY: the device is exclusively owned (the handle is never cloned or handed
-// out) and the cores this crate compiles hold no mutable file-scope state, so
-// all mutation is behind `data_ptr`. This is a **per-core** property: a core
-// added to `build.rs`'s ENABLED list must be checked for mutable globals before
-// it is trusted here. Not `Sync`: two threads must not write one chip at once.
+// out). After start, all mutation is behind `data_ptr`. Some cores build
+// file-scope tables or count users in `Start` and `Stop`, so `ffi` runs those
+// calls under one lock. This is a **per-core** property: a core added to
+// `build.rs`'s ENABLED list must not write file-scope state outside `Start` and
+// `Stop`. Not `Sync`: two threads must not write one chip at once.
 unsafe impl Send for LibVgmChip {}
 
 impl LibVgmChip {
@@ -1820,6 +1821,54 @@ mod tests {
             );
             assert!(chip.native_rate() > 0, "{} has no rate", spec.kind.name());
         }
+    }
+
+    /// Many threads start and stop every chip at once without a crash.
+    ///
+    /// Some cores build file-scope tables on their first start. Without the
+    /// lifecycle lock, a thread can read a half-built table. The race only
+    /// shows on the first start in a process, so the next test also checks the
+    /// lock itself.
+    #[test]
+    fn starting_every_chip_from_many_threads_at_once_does_not_crash() {
+        const THREADS: usize = 16;
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for spec in SPECS {
+                        let mut chip = LibVgmChip::new(spec);
+                        chip.reset(4_000_000, false);
+                        assert!(chip.is_started(), "{} did not start", spec.id);
+                    }
+                });
+            }
+        });
+    }
+
+    /// A chip start waits while another thread is inside a device start or stop.
+    #[test]
+    fn a_chip_start_waits_for_the_device_lifecycle_lock() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let started = AtomicBool::new(false);
+        let guard = ffi::lifecycle_guard();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut chip = LibVgmChip::new(spec(ChipKind::Sn76489));
+                chip.reset(3_579_545, false);
+                started.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !started.load(Ordering::SeqCst),
+                "a chip started while the lifecycle lock was held"
+            );
+            drop(guard);
+        });
+        assert!(started.load(Ordering::SeqCst));
     }
 
     /// A chip's several rows must each start a *different* libvgm core, or a
