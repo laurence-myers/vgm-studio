@@ -763,6 +763,24 @@ const fn sr_mode(kind: ChipKind) -> u8 {
     }
 }
 
+/// Whether libvgm's K051649 core can take this write without leaving its state.
+///
+/// The core latches a register, then indexes its five-entry `channel_list` with
+/// it and never checks the range: frequency uses `register >> 1`, volume uses
+/// `register & 7`, and the K052539 wave RAM (`plus`, the header variant flag)
+/// uses `register >> 5`. A VGM file can write any register, so a write that
+/// would index past channel 4 is dropped here, as the real chip ignores it.
+/// `port` is the VGM port; the core sees `port & 0x7F` as its address.
+const fn scc_write_is_safe(plus: bool, port: u8, addr: u16) -> bool {
+    let register = addr as u8;
+    match port & 0x7F {
+        0 | 4 => !plus || register < 0xA0,
+        1 => register < 10,
+        2 => register & 0x07 < 5,
+        _ => true,
+    }
+}
+
 /// The option bits a device starts with: the per-chip defaults plus what the
 /// header's variant flag adds.
 ///
@@ -916,6 +934,9 @@ impl ChipCore for LibVgmChip {
 
     fn write(&mut self, port: u8, addr: u16, data: u16) {
         if !self.is_started() {
+            return;
+        }
+        if self.spec.kind == ChipKind::K051649 && !scc_write_is_safe(self.variant, port, addr) {
             return;
         }
         // Upstream's `Cmd_RF5C_Reg` bank patch: the player watches the RF5C
@@ -1878,6 +1899,90 @@ mod tests {
             let mut out = vec![0i32; 256];
             chip.render(&mut out);
             assert_eq!(out.len(), 256, "{} rendered", spec.kind.name());
+        }
+    }
+
+    /// Every K051649 write that reaches the core stays inside its five
+    /// channels.
+    ///
+    /// The core indexes `channel_list[5]` with the latched register without a
+    /// range check, so an out-of-range write corrupts the heap. The indexes
+    /// below are the ones `k051649.c` computes, for both the K051649 and the
+    /// K052539 (`mode_plus`) wave RAM.
+    #[test]
+    fn k051649_writes_that_reach_the_core_index_only_five_channels() {
+        for plus in [false, true] {
+            for port in 0..=u8::MAX {
+                for addr in 0..=0x1FFu16 {
+                    if !scc_write_is_safe(plus, port, addr) {
+                        continue;
+                    }
+                    let register = usize::from(addr as u8);
+                    let channel = match port & 0x7F {
+                        0 | 4 if plus => Some(register >> 5),
+                        1 => Some(register >> 1),
+                        2 => Some(register & 0x07),
+                        _ => None,
+                    };
+                    if let Some(channel) = channel {
+                        assert!(
+                            channel < 5,
+                            "plus {plus}, port {port}, addr {addr:#x} reaches channel {channel}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The guard drops only writes that the core cannot take: every register
+    /// the real chip has still passes.
+    #[test]
+    fn k051649_guard_passes_every_register_the_chip_has() {
+        for plus in [false, true] {
+            assert!(
+                (0..0x80).all(|addr| scc_write_is_safe(plus, 0, addr)),
+                "wave RAM"
+            );
+            assert!(
+                (0..10).all(|addr| scc_write_is_safe(plus, 1, addr)),
+                "frequency"
+            );
+            assert!(
+                (0..5).all(|addr| scc_write_is_safe(plus, 2, addr)),
+                "volume"
+            );
+            assert!(scc_write_is_safe(plus, 3, 0), "key on/off");
+            assert!(scc_write_is_safe(plus, 5, 0), "test register");
+        }
+        assert!(scc_write_is_safe(true, 4, 0x9F), "last K052539 wave byte");
+        assert!(!scc_write_is_safe(false, 1, 0x10), "frequency of channel 8");
+        assert!(!scc_write_is_safe(false, 2, 0x05), "volume of channel 5");
+        assert!(
+            !scc_write_is_safe(true, 4, 0xA0),
+            "wave of channel 5 on a K052539"
+        );
+    }
+
+    /// Writing every port and register of a K051649 does not crash.
+    ///
+    /// Before the guard, a latch value above 9 on the frequency port wrote
+    /// past the end of the chip state. This crashed the test run at random
+    /// (STATUS_ACCESS_VIOLATION, or STATUS_HEAP_CORRUPTION).
+    #[test]
+    fn writing_every_k051649_port_and_register_does_not_corrupt_the_heap() {
+        for variant in [false, true] {
+            for _ in 0..4 {
+                let mut chip = LibVgmChip::new(spec(ChipKind::K051649));
+                chip.reset(3_579_545, variant);
+                for port in 0..=u8::MAX {
+                    for addr in 0..=0xFFu16 {
+                        chip.write(port, addr, 0x80);
+                    }
+                }
+                let mut out = vec![0i32; 256];
+                chip.render(&mut out);
+            }
         }
     }
 
